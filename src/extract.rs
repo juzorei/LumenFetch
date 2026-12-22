@@ -89,12 +89,13 @@ pub fn extract_with_options(html: &str, base_url: &str, main_only: bool) -> Extr
     };
     let mut markdown = String::new();
     if let Some(root) = content_root {
-        render_children(root.children(), &mut markdown, base.as_ref());
+        render_children(root.children(), &mut markdown, base.as_ref(), 0);
     } else {
         render_children(
             document.tree.root().children(),
             &mut markdown,
             base.as_ref(),
+            0,
         );
     }
     let markdown = cleanup_markdown(&markdown);
@@ -354,15 +355,25 @@ fn render_children(
     children: ego_tree::iter::Children<'_, Node>,
     out: &mut String,
     base: Option<&Url>,
+    list_depth: usize,
 ) {
     for child in children {
-        render_node(child, out, base);
+        render_node(child, out, base, list_depth);
     }
 }
 
-fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
+fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>, list_depth: usize) {
     match node.value() {
-        Node::Text(text) => out.push_str(&collapse_whitespace(text)),
+        Node::Text(text) => {
+            let collapsed = collapse_whitespace(text);
+            if collapsed.trim().is_empty() {
+                if !out.is_empty() && !out.ends_with(['\n', ' ']) {
+                    out.push(' ');
+                }
+            } else {
+                out.push_str(&collapsed);
+            }
+        }
         Node::Element(element) => {
             let tag = element.name();
             if matches!(
@@ -377,13 +388,13 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
                     ensure_blank_line(out);
                     out.push_str(&"#".repeat(level));
                     out.push(' ');
-                    render_children(node.children(), out, base);
+                    render_children(node.children(), out, base, list_depth);
                     out.push('\n');
                 }
                 "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "aside"
                 | "figure" | "figcaption" | "thead" | "tbody" | "tr" => {
                     ensure_newline(out);
-                    render_children(node.children(), out, base);
+                    render_children(node.children(), out, base, list_depth);
                     ensure_newline(out);
                 }
                 "table" => {
@@ -398,12 +409,13 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
                 }
                 "td" | "th" => {
                     // Reached only when a table could not be rendered as Markdown.
-                    render_children(node.children(), out, base);
+                    render_children(node.children(), out, base, list_depth);
                     out.push(' ');
                 }
                 "ul" | "ol" => {
                     ensure_newline(out);
                     let ordered = tag == "ol";
+                    let indent = "  ".repeat(list_depth);
                     let mut index = if ordered {
                         element
                             .attr("start")
@@ -417,28 +429,36 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
                             if element.name() != "li" {
                                 continue;
                             }
+                            let mut item = String::new();
+                            render_children(child.children(), &mut item, base, list_depth + 1);
+                            let item = item.trim_end();
                             ensure_newline(out);
+                            out.push_str(&indent);
                             if ordered {
                                 out.push_str(&format!("{index}. "));
                                 index += 1;
                             } else {
                                 out.push_str("- ");
                             }
-                            render_children(child.children(), out, base);
-                            out.push('\n');
+                            out.push_str(item);
+                            ensure_newline(out);
                         }
                     }
                     ensure_newline(out);
                 }
                 "li" => {
+                    let mut item = String::new();
+                    render_children(node.children(), &mut item, base, list_depth + 1);
+                    let item = item.trim_end();
                     ensure_newline(out);
+                    out.push_str(&"  ".repeat(list_depth));
                     out.push_str("- ");
-                    render_children(node.children(), out, base);
-                    out.push('\n');
+                    out.push_str(item);
+                    ensure_newline(out);
                 }
                 "blockquote" => {
                     let mut inner = String::new();
-                    render_children(node.children(), &mut inner, base);
+                    render_children(node.children(), &mut inner, base, list_depth);
                     ensure_blank_line(out);
                     for line in inner.trim().lines() {
                         out.push_str("> ");
@@ -471,22 +491,22 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
                 }
                 "code" => {
                     out.push('`');
-                    render_children(node.children(), out, base);
+                    render_children(node.children(), out, base, list_depth);
                     out.push('`');
                 }
                 "strong" | "b" => {
                     out.push_str("**");
-                    render_children(node.children(), out, base);
+                    render_children(node.children(), out, base, list_depth);
                     out.push_str("**");
                 }
                 "em" | "i" => {
                     out.push('*');
-                    render_children(node.children(), out, base);
+                    render_children(node.children(), out, base, list_depth);
                     out.push('*');
                 }
                 "del" | "s" => {
                     out.push_str("~~");
-                    render_children(node.children(), out, base);
+                    render_children(node.children(), out, base, list_depth);
                     out.push_str("~~");
                 }
                 "hr" => {
@@ -501,12 +521,12 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
                         href.filter(|href| !href.is_empty() && !href.starts_with("javascript:"))
                     {
                         out.push('[');
-                        render_children(node.children(), out, base);
+                        render_children(node.children(), out, base, list_depth);
                         out.push_str("](");
                         out.push_str(&href);
                         out.push(')');
                     } else {
-                        render_children(node.children(), out, base);
+                        render_children(node.children(), out, base, list_depth);
                     }
                 }
                 "img" => {
@@ -519,7 +539,7 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
                     }
                 }
                 "br" => out.push('\n'),
-                _ => render_children(node.children(), out, base),
+                _ => render_children(node.children(), out, base, list_depth),
             }
         }
         _ => {}
@@ -616,7 +636,7 @@ fn collect_table_rows(
                         return false;
                     }
                     let mut raw = String::new();
-                    render_children(cell.children(), &mut raw, base);
+                    render_children(cell.children(), &mut raw, base, 0);
                     cells.push(markdown_table_cell(&raw));
                 }
                 if cells.is_empty() {
@@ -1112,6 +1132,68 @@ mod tests {
         let extracted = extract(&html, "https://example.test");
         assert_eq!(extracted.word_count, 201);
         assert_eq!(extracted.reading_time_minutes, 2);
+    }
+
+    #[test]
+    fn renders_nested_lists_with_two_space_indentation() {
+        let html = r#"
+            <html><body>
+              <ul>
+                <li>Parent
+                  <ul>
+                    <li>Child one</li>
+                    <li>Child two
+                      <ul>
+                        <li>Grandchild</li>
+                      </ul>
+                    </li>
+                  </ul>
+                </li>
+                <li>Sibling</li>
+              </ul>
+            </body></html>
+        "#;
+        let extracted = extract(html, "https://example.test");
+        assert_eq!(
+            extracted.markdown,
+            "- Parent\n  - Child one\n  - Child two\n    - Grandchild\n- Sibling"
+        );
+    }
+
+    #[test]
+    fn renders_nested_ordered_lists_and_mixed_nesting() {
+        let html = r#"
+            <html><body>
+              <ol start="2">
+                <li>Second
+                  <ol>
+                    <li>Nested second</li>
+                    <li>Nested third
+                      <ul><li>Bullet</li></ul>
+                    </li>
+                  </ol>
+                </li>
+                <li>Third</li>
+              </ol>
+            </body></html>
+        "#;
+        let extracted = extract(html, "https://example.test");
+        assert_eq!(
+            extracted.markdown,
+            "2. Second\n  1. Nested second\n  2. Nested third\n    - Bullet\n3. Third"
+        );
+    }
+
+    #[test]
+    fn keeps_flat_list_output_compatible() {
+        let html = r#"
+            <html><body>
+              <ul><li>First</li><li>Second</li></ul>
+              <ol><li>One</li><li>Two</li></ol>
+            </body></html>
+        "#;
+        let extracted = extract(html, "https://example.test");
+        assert_eq!(extracted.markdown, "- First\n- Second\n1. One\n2. Two");
     }
 
     #[test]
