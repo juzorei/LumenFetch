@@ -1,6 +1,6 @@
 [package]
 name = "lumenfetch"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Fetch web pages and extract clean Markdown/JSON without a full browser"
