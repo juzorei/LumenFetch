@@ -2,10 +2,14 @@ mod extract;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::header::{HeaderName, HeaderValue, COOKIE};
+use reqwest::redirect::Policy;
 use serde_json::json;
 use std::time::Duration;
 use url::Url;
+
+const DEFAULT_MAX_REDIRECTS: u32 = 10;
+const MAX_REDIRECTS_LIMIT: i64 = 20;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -48,6 +52,22 @@ struct FetchArgs {
     /// Prefer article/main content for markdown and text.
     #[arg(long)]
     main: bool,
+    /// HTTP(S) or SOCKS proxy URL, e.g. --proxy http://127.0.0.1:8080.
+    #[arg(long, value_parser = parse_proxy_arg)]
+    proxy: Option<String>,
+    /// Cookie header value, e.g. --cookie "session=abc; theme=dark" (repeatable).
+    #[arg(long = "cookie", value_parser = parse_cookie_arg)]
+    cookies: Vec<String>,
+    /// Maximum number of redirects to follow (0 disables redirects).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_REDIRECTS,
+        value_parser = clap::value_parser!(u32).range(0..=MAX_REDIRECTS_LIMIT)
+    )]
+    max_redirects: u32,
+    /// Basic auth credentials in "user:password" form.
+    #[arg(long, value_parser = parse_basic_auth_arg)]
+    basic_auth: Option<String>,
 }
 
 #[tokio::main]
@@ -74,10 +94,26 @@ async fn fetch(args: FetchArgs) -> Result<String> {
         .user_agent
         .clone()
         .unwrap_or_else(|| format!("lumenfetch/{}", env!("CARGO_PKG_VERSION")));
-    let client = reqwest::Client::builder()
-        .user_agent(user_agent.clone())
+    let cookie_header = build_cookie_header(&args.cookies)?;
+    let basic_auth = args
+        .basic_auth
+        .as_deref()
+        .map(parse_basic_auth)
+        .transpose()?;
+
+    let mut client_builder = reqwest::Client::builder()
+        .user_agent(user_agent)
         .timeout(Duration::from_secs(args.timeout.max(1)))
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(redirect_policy(args.max_redirects));
+    let proxy_label = if let Some(raw) = args.proxy.as_deref() {
+        let proxy = parse_proxy(raw)?;
+        let label = raw.trim().to_string();
+        client_builder = client_builder.proxy(proxy);
+        Some(label)
+    } else {
+        None
+    };
+    let client = client_builder
         .build()
         .context("failed to build HTTP client")?;
 
@@ -109,11 +145,17 @@ async fn fetch(args: FetchArgs) -> Result<String> {
             .with_context(|| format!("invalid header value for {name}"))?;
         request = request.header(name, value);
     }
+    if let Some(cookie) = cookie_header {
+        request = request.header(COOKIE, cookie);
+    }
+    if let Some((user, pass)) = basic_auth {
+        request = request.basic_auth(user, Some(pass));
+    }
 
-    let response = request
-        .send()
-        .await
-        .with_context(|| format!("request to {} failed", args.url))?;
+    let response = request.send().await.with_context(|| match &proxy_label {
+        Some(proxy) => format!("request to {} via proxy {proxy} failed", args.url),
+        None => format!("request to {} failed", args.url),
+    })?;
     let status = response.status();
     if !status.is_success() {
         bail!("HTTP {status} for {}", args.url);
@@ -154,6 +196,97 @@ async fn fetch(args: FetchArgs) -> Result<String> {
         other => bail!("unsupported format {other:?}; expected markdown, text, html or json"),
     };
     Ok(output)
+}
+
+fn redirect_policy(max_redirects: u32) -> Policy {
+    if max_redirects == 0 {
+        Policy::none()
+    } else {
+        Policy::limited(max_redirects as usize)
+    }
+}
+
+/// Parse and validate a proxy URL for `reqwest::Proxy::all`.
+fn parse_proxy(raw: &str) -> Result<reqwest::Proxy> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("proxy URL must not be empty");
+    }
+    let url = Url::parse(trimmed).with_context(|| format!("invalid proxy URL {trimmed:?}"))?;
+    if url.host_str().is_none() {
+        bail!("proxy URL {trimmed:?} has no host");
+    }
+    match url.scheme() {
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => {}
+        other => bail!(
+            "unsupported proxy scheme {other:?}; expected http, https, socks4, socks4a, socks5 or socks5h"
+        ),
+    }
+    reqwest::Proxy::all(url).with_context(|| format!("invalid proxy URL {trimmed:?}"))
+}
+
+fn parse_proxy_arg(raw: &str) -> Result<String, String> {
+    parse_proxy(raw)
+        .map(|_| raw.trim().to_string())
+        .map_err(|err| err.to_string())
+}
+
+fn validate_cookie(raw: &str) -> Result<&str> {
+    let cookie = raw.trim();
+    if cookie.is_empty() {
+        bail!("cookie value must not be empty");
+    }
+    if !cookie.contains('=') {
+        bail!("cookie must be in 'name=value' form: {raw:?}");
+    }
+    if cookie.contains(['\r', '\n']) {
+        bail!("cookie must not contain CR or LF characters");
+    }
+    Ok(cookie)
+}
+
+fn parse_cookie_arg(raw: &str) -> Result<String, String> {
+    validate_cookie(raw)
+        .map(str::to_string)
+        .map_err(|err| err.to_string())
+}
+
+/// Join one or more `--cookie` values into a single `Cookie` header value.
+fn build_cookie_header(values: &[String]) -> Result<Option<HeaderValue>> {
+    let mut parts = Vec::with_capacity(values.len());
+    for raw in values {
+        parts.push(validate_cookie(raw)?);
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let joined = parts.join("; ");
+    HeaderValue::from_str(&joined)
+        .map(Some)
+        .context("invalid cookie header value")
+}
+
+fn parse_basic_auth(raw: &str) -> Result<(&str, &str)> {
+    let credentials = raw.trim();
+    if credentials.is_empty() {
+        bail!("basic auth credentials must not be empty");
+    }
+    let (user, pass) = credentials
+        .split_once(':')
+        .ok_or_else(|| anyhow!("basic auth must be in 'user:password' form"))?;
+    if user.is_empty() {
+        bail!("basic auth username must not be empty");
+    }
+    if credentials.contains(['\r', '\n']) {
+        bail!("basic auth credentials must not contain CR or LF characters");
+    }
+    Ok((user, pass))
+}
+
+fn parse_basic_auth_arg(raw: &str) -> Result<String, String> {
+    parse_basic_auth(raw)
+        .map(|_| raw.trim().to_string())
+        .map_err(|err| err.to_string())
 }
 
 fn truncate_chars(value: String, max_chars: Option<usize>) -> String {
