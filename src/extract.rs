@@ -2,6 +2,7 @@ use ego_tree::NodeRef;
 use scraper::node::Node;
 use scraper::{Html, Selector};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -16,7 +17,7 @@ pub struct Heading {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Extracted {
     pub title: Option<String>,
     pub description: Option<String>,
@@ -27,9 +28,19 @@ pub struct Extracted {
     pub links: Vec<Link>,
     pub headings: Vec<Heading>,
     pub word_count: usize,
+    pub open_graph: BTreeMap<String, String>,
+    pub twitter: BTreeMap<String, String>,
+    pub json_ld: Vec<serde_json::Value>,
 }
 
+#[cfg(test)]
 pub fn extract(html: &str, base_url: &str) -> Extracted {
+    extract_with_options(html, base_url, false)
+}
+
+/// Extract page data. When `main_only` is true, Markdown and text prefer
+/// `article`, `main` or `[role=main]` instead of the whole body.
+pub fn extract_with_options(html: &str, base_url: &str, main_only: bool) -> Extracted {
     let document = Html::parse_document(html);
     let base = Url::parse(base_url).ok();
 
@@ -44,13 +55,28 @@ pub fn extract(html: &str, base_url: &str) -> Extracted {
 
     let links = extract_links(&document, base.as_ref());
     let headings = extract_headings(&document);
+    let open_graph = extract_meta_map(&document, "og:");
+    let twitter = extract_meta_map(&document, "twitter:");
+    let json_ld = extract_json_ld(&document);
 
     let body = document
         .select(&Selector::parse("body").expect("valid selector"))
         .next();
+    let content_root = if main_only {
+        ["article", "main", "[role=\"main\"]"]
+            .iter()
+            .find_map(|selector| {
+                Selector::parse(selector)
+                    .ok()
+                    .and_then(|selector| document.select(&selector).next())
+            })
+            .or(body)
+    } else {
+        body
+    };
     let mut markdown = String::new();
-    if let Some(body) = body {
-        render_children(body.children(), &mut markdown, base.as_ref());
+    if let Some(root) = content_root {
+        render_children(root.children(), &mut markdown, base.as_ref());
     } else {
         render_children(
             document.tree.root().children(),
@@ -60,10 +86,10 @@ pub fn extract(html: &str, base_url: &str) -> Extracted {
     }
     let markdown = cleanup_markdown(&markdown);
 
-    let text = body
-        .map(|body| {
+    let text = content_root
+        .map(|root| {
             let mut raw = String::new();
-            collect_visible_text(*body, &mut raw);
+            collect_visible_text(*root, &mut raw);
             collapse_whitespace(&raw).trim().to_string()
         })
         .unwrap_or_default();
@@ -79,7 +105,45 @@ pub fn extract(html: &str, base_url: &str) -> Extracted {
         links,
         headings,
         word_count,
+        open_graph,
+        twitter,
+        json_ld,
     }
+}
+
+fn extract_meta_map(document: &Html, prefix: &str) -> BTreeMap<String, String> {
+    let selector = Selector::parse("meta").expect("valid selector");
+    let mut map = BTreeMap::new();
+    for element in document.select(&selector) {
+        let key = element
+            .value()
+            .attr("property")
+            .or_else(|| element.value().attr("name"))
+            .map(|value| value.trim().to_ascii_lowercase());
+        let content = element.value().attr("content").map(str::trim);
+        if let (Some(key), Some(content)) = (key, content) {
+            if key.starts_with(prefix) && !content.is_empty() {
+                map.entry(key).or_insert_with(|| content.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn extract_json_ld(document: &Html) -> Vec<serde_json::Value> {
+    let selector = Selector::parse("script[type=\"application/ld+json\"]").expect("valid selector");
+    let mut values = Vec::new();
+    for element in document.select(&selector) {
+        let raw = element.text().collect::<String>();
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+            values.push(value);
+        }
+    }
+    values
 }
 
 fn select_first_text(document: &Html, selector: &str) -> Option<String> {
@@ -472,5 +536,36 @@ mod tests {
     #[test]
     fn collapses_whitespace() {
         assert_eq!(collapse_whitespace("a   b\n\tc "), "a b c ");
+    }
+
+    #[test]
+    fn extracts_open_graph_twitter_json_ld_and_main_content() {
+        let html = r#"
+            <html><head>
+              <meta property="og:title" content="OG Title">
+              <meta property="og:image" content="https://example.test/og.png">
+              <meta name="twitter:card" content="summary_large_image">
+              <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"LD"}</script>
+            </head><body>
+              <nav>Site navigation</nav>
+              <article><h1>Article heading</h1><p>Main article text.</p></article>
+              <footer>Footer text</footer>
+            </body></html>
+        "#;
+        let extracted = extract_with_options(html, "https://example.test/post", true);
+        assert_eq!(
+            extracted.open_graph.get("og:title").map(String::as_str),
+            Some("OG Title")
+        );
+        assert_eq!(
+            extracted.twitter.get("twitter:card").map(String::as_str),
+            Some("summary_large_image")
+        );
+        assert_eq!(extracted.json_ld.len(), 1);
+        assert_eq!(extracted.json_ld[0]["headline"], "LD");
+        assert!(extracted.text.contains("Main article text."));
+        assert!(!extracted.text.contains("Site navigation"));
+        assert!(!extracted.text.contains("Footer text"));
+        assert!(extracted.markdown.contains("# Article heading"));
     }
 }

@@ -45,6 +45,9 @@ struct FetchArgs {
     /// Respect robots.txt Disallow rules (basic parser).
     #[arg(long)]
     obey_robots: bool,
+    /// Prefer article/main content for markdown and text.
+    #[arg(long)]
+    main: bool,
 }
 
 #[tokio::main]
@@ -131,15 +134,15 @@ async fn fetch(args: FetchArgs) -> Result<String> {
     let output = match format.as_str() {
         "html" => body,
         "text" => {
-            let extracted = extract::extract(&body, &final_url);
+            let extracted = extract::extract_with_options(&body, &final_url, args.main);
             truncate_chars(extracted.text, args.max_chars)
         }
         "markdown" | "md" => {
-            let extracted = extract::extract(&body, &final_url);
+            let extracted = extract::extract_with_options(&body, &final_url, args.main);
             truncate_chars(extracted.markdown, args.max_chars)
         }
         "json" => {
-            let extracted = extract::extract(&body, &final_url);
+            let extracted = extract::extract_with_options(&body, &final_url, args.main);
             serde_json::to_string_pretty(&json!({
                 "url": args.url,
                 "final_url": final_url,
