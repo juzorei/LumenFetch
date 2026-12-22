@@ -21,8 +21,9 @@ Lightweight CLI for fetching web pages and extracting clean Markdown, text, HTML
 - Optional on-disk response cache with TTL and conditional revalidation using `ETag` / `Last-Modified`.
 - Output formats: `markdown`, `text`, `html`, `json`.
 - Breadth-first `crawl` subcommand with depth/page limits, same-origin filtering, concurrency and `json`/`jsonl` reports.
-- DOM extraction: title, meta description, canonical, lang, headings, links, main text, Open Graph, Twitter Card and JSON-LD.
-- Markdown conversion for headings, paragraphs, lists, links, images, code blocks with language hints, tables, blockquotes and horizontal rules.
+- DOM extraction: title, meta description, canonical, lang, headings, links, images, author, published time, reading time, word count, main text, Open Graph, Twitter Card and JSON-LD.
+- Markdown conversion for headings, paragraphs, nested ordered/unordered lists, links, images, code blocks with language hints, tables, blockquotes and horizontal rules.
+- Write `fetch` or `crawl` output directly to a file with `--output`, creating parent directories automatically.
 - Relative URL resolution against the final URL.
 - Optional `--main` mode that prefers `article`, `main` or `[role=main]` content.
 - Basic `robots.txt` support (`User-agent: *` / `lumenfetch`, `Disallow`).
@@ -37,6 +38,7 @@ cargo build --release
 ./target/release/lumenfetch fetch https://example.com --format markdown
 ./target/release/lumenfetch fetch https://example.com --format json
 ./target/release/lumenfetch fetch https://example.com --format text --max-chars 500
+./target/release/lumenfetch fetch https://example.com --format markdown --output pages/example.md
 
 # Retry transient failures with exponential backoff
 ./target/release/lumenfetch fetch https://example.com --retries 3
@@ -83,6 +85,7 @@ cargo build --release
 | `--cache-ttl <SECONDS>` | Cache freshness lifetime in seconds (default 3600; `0` always revalidates) |
 | `--no-cache` | Disable the response cache even when `--cache-dir` is set |
 | `--max-chars <N>` | Truncate markdown/text output |
+| `--output <PATH>` | Write output to `PATH` instead of stdout (parent directories are created; supported by `fetch` and `crawl`) |
 | `--obey-robots` | Respect basic robots.txt rules |
 | `--main` | Prefer article/main content for Markdown and text |
 
@@ -213,7 +216,11 @@ Example `json` report:
     "text": "Example Domain ...",
     "links": [{"text": "More information...", "href": "https://iana.org/domains/example"}],
     "headings": [{"level": 1, "text": "Example Domain"}],
+    "images": [],
+    "author": null,
+    "published_time": null,
     "word_count": 28,
+    "reading_time_minutes": 1,
     "open_graph": {"og:title": "Example Domain"},
     "twitter": {},
     "json_ld": []
@@ -224,6 +231,8 @@ Example `json` report:
 ## Limitations
 
 - No JavaScript execution or CDP/Playwright compatibility.
+- Images are reported from `img[src]` / `img[data-src]` metadata only; `srcset`, inline SVG and CSS background images are not parsed, and images are not downloaded.
+- Reading time assumes 200 words per minute and is computed from the extracted visible text.
 - Cookies are sent only as explicit `--cookie` request headers; there is no persistent cookie jar or `Set-Cookie` handling.
 - One explicit proxy URL per request; PAC files and system proxy auto-detection are not supported.
 - Authentication is limited to HTTP Basic auth (`--basic-auth`).
