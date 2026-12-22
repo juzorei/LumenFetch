@@ -1,15 +1,25 @@
+mod cache;
 mod extract;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use reqwest::header::{HeaderName, HeaderValue, COOKIE};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, COOKIE, ETAG, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
+};
 use reqwest::redirect::Policy;
 use serde_json::json;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const DEFAULT_MAX_REDIRECTS: u32 = 10;
 const MAX_REDIRECTS_LIMIT: i64 = 20;
+const DEFAULT_RETRIES: u8 = 2;
+const MAX_RETRIES_LIMIT: i64 = 10;
+const DEFAULT_RETRY_DELAY_MS: u64 = 200;
+const MAX_RETRY_DELAY_MS: u64 = 2_000;
+const DEFAULT_CACHE_TTL_SECS: u64 = 3_600;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -68,6 +78,66 @@ struct FetchArgs {
     /// Basic auth credentials in "user:password" form.
     #[arg(long, value_parser = parse_basic_auth_arg)]
     basic_auth: Option<String>,
+    /// Retry network errors, HTTP 429 and 5xx responses up to N times (0 disables retries).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_RETRIES,
+        value_parser = clap::value_parser!(u8).range(0..=MAX_RETRIES_LIMIT)
+    )]
+    retries: u8,
+    /// Base retry delay in milliseconds for exponential backoff (capped at 2000 ms).
+    #[arg(long, default_value_t = DEFAULT_RETRY_DELAY_MS)]
+    retry_delay_ms: u64,
+    /// Directory for the on-disk HTTP response cache.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    /// Cache freshness lifetime in seconds (0 always revalidates).
+    #[arg(long, default_value_t = DEFAULT_CACHE_TTL_SECS)]
+    cache_ttl: u64,
+    /// Disable the HTTP response cache even when --cache-dir is set.
+    #[arg(long)]
+    no_cache: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FetchedPage {
+    status: u16,
+    content_type: String,
+    final_url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    body: String,
+}
+
+impl FetchedPage {
+    fn from_cache(entry: cache::CacheEntry) -> Self {
+        Self {
+            status: entry.status,
+            content_type: entry.content_type,
+            final_url: entry.final_url,
+            etag: entry.etag,
+            last_modified: entry.last_modified,
+            body: entry.body,
+        }
+    }
+
+    fn to_cache_entry(&self, fetched_at: u64) -> cache::CacheEntry {
+        cache::CacheEntry {
+            status: self.status,
+            content_type: self.content_type.clone(),
+            final_url: self.final_url.clone(),
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+            fetched_at,
+            body: self.body.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RetryConfig {
+    retries: u8,
+    base_delay_ms: u64,
 }
 
 #[tokio::main]
@@ -100,6 +170,7 @@ async fn fetch(args: FetchArgs) -> Result<String> {
         .as_deref()
         .map(parse_basic_auth)
         .transpose()?;
+    let request_headers = parse_headers(&args.headers)?;
 
     let mut client_builder = reqwest::Client::builder()
         .user_agent(user_agent)
@@ -116,6 +187,10 @@ async fn fetch(args: FetchArgs) -> Result<String> {
     let client = client_builder
         .build()
         .context("failed to build HTTP client")?;
+    let request_context = match &proxy_label {
+        Some(proxy) => format!("request to {} via proxy {proxy} failed", args.url),
+        None => format!("request to {} failed", args.url),
+    };
 
     if args.obey_robots {
         let origin = format!(
@@ -134,8 +209,113 @@ async fn fetch(args: FetchArgs) -> Result<String> {
         }
     }
 
-    let mut request = client.get(url.clone());
-    for raw in &args.headers {
+    let cache_enabled = args.cache_dir.is_some() && !args.no_cache;
+    let cache_key = cache::key("GET", url.as_str());
+    let mut cached_entry = None;
+    if cache_enabled {
+        if let Some(cache_dir) = args.cache_dir.as_deref() {
+            cached_entry = cache::load(cache_dir, &cache_key).ok().flatten();
+        }
+    }
+    if let Some(entry) = &cached_entry {
+        if cache::is_fresh(entry, args.cache_ttl, unix_timestamp()) {
+            return render_output(&args, &FetchedPage::from_cache(entry.clone()));
+        }
+    }
+
+    let mut headers = request_headers;
+    if !headers.contains_key(IF_NONE_MATCH) && !headers.contains_key(IF_MODIFIED_SINCE) {
+        if let Some(entry) = &cached_entry {
+            add_validator_header(&mut headers, IF_NONE_MATCH, entry.etag.as_deref());
+            add_validator_header(
+                &mut headers,
+                IF_MODIFIED_SINCE,
+                entry.last_modified.as_deref(),
+            );
+        }
+    }
+
+    let retry = RetryConfig {
+        retries: args.retries,
+        base_delay_ms: args.retry_delay_ms,
+    };
+    let page = request_with_retries(
+        &client,
+        &url,
+        &headers,
+        cookie_header.as_ref(),
+        basic_auth,
+        retry,
+        &request_context,
+    )
+    .await?;
+
+    let page = if page.status == 304 {
+        let Some(mut entry) = cached_entry else {
+            bail!("HTTP 304 Not Modified for {}", args.url);
+        };
+        if page.etag.is_some() {
+            entry.etag = page.etag;
+        }
+        if page.last_modified.is_some() {
+            entry.last_modified = page.last_modified;
+        }
+        if !page.content_type.is_empty() {
+            entry.content_type = page.content_type;
+        }
+        entry.fetched_at = unix_timestamp();
+        if cache_enabled {
+            if let Some(cache_dir) = args.cache_dir.as_deref() {
+                let _ = cache::store(cache_dir, &cache_key, &entry);
+            }
+        }
+        FetchedPage::from_cache(entry)
+    } else {
+        if !(200..300).contains(&page.status) {
+            bail!("HTTP {} for {}", page.status, args.url);
+        }
+        if cache_enabled {
+            if let Some(cache_dir) = args.cache_dir.as_deref() {
+                let entry = page.to_cache_entry(unix_timestamp());
+                let _ = cache::store(cache_dir, &cache_key, &entry);
+            }
+        }
+        page
+    };
+
+    render_output(&args, &page)
+}
+
+fn render_output(args: &FetchArgs, page: &FetchedPage) -> Result<String> {
+    let format = args.format.to_ascii_lowercase();
+    let output = match format.as_str() {
+        "html" => page.body.clone(),
+        "text" => {
+            let extracted = extract::extract_with_options(&page.body, &page.final_url, args.main);
+            truncate_chars(extracted.text, args.max_chars)
+        }
+        "markdown" | "md" => {
+            let extracted = extract::extract_with_options(&page.body, &page.final_url, args.main);
+            truncate_chars(extracted.markdown, args.max_chars)
+        }
+        "json" => {
+            let extracted = extract::extract_with_options(&page.body, &page.final_url, args.main);
+            serde_json::to_string_pretty(&json!({
+                "url": args.url,
+                "final_url": page.final_url,
+                "status": page.status,
+                "content_type": page.content_type,
+                "extracted": extracted,
+            }))?
+        }
+        other => bail!("unsupported format {other:?}; expected markdown, text, html or json"),
+    };
+    Ok(output)
+}
+
+fn parse_headers(raw_headers: &[String]) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    for raw in raw_headers {
         let (name, value) = raw
             .split_once(':')
             .ok_or_else(|| anyhow!("header must be in 'Name: value' form: {raw:?}"))?;
@@ -143,59 +323,161 @@ async fn fetch(args: FetchArgs) -> Result<String> {
             .with_context(|| format!("invalid header name {name:?}"))?;
         let value = HeaderValue::from_str(value.trim())
             .with_context(|| format!("invalid header value for {name}"))?;
-        request = request.header(name, value);
+        headers.append(name, value);
+    }
+    Ok(headers)
+}
+
+fn add_validator_header(headers: &mut HeaderMap, name: HeaderName, value: Option<&str>) {
+    if headers.contains_key(&name) {
+        return;
+    }
+    let Some(value) = value else {
+        return;
+    };
+    if let Ok(value) = HeaderValue::from_str(value) {
+        headers.insert(name, value);
+    }
+}
+
+fn build_http_request(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &HeaderMap,
+    cookie_header: Option<&HeaderValue>,
+    basic_auth: Option<(&str, &str)>,
+) -> reqwest::RequestBuilder {
+    let mut request = client.get(url.clone());
+    for (name, value) in headers {
+        request = request.header(name.clone(), value.clone());
     }
     if let Some(cookie) = cookie_header {
-        request = request.header(COOKIE, cookie);
+        request = request.header(COOKIE, cookie.clone());
     }
     if let Some((user, pass)) = basic_auth {
         request = request.basic_auth(user, Some(pass));
     }
+    request
+}
 
-    let response = request.send().await.with_context(|| match &proxy_label {
-        Some(proxy) => format!("request to {} via proxy {proxy} failed", args.url),
-        None => format!("request to {} failed", args.url),
-    })?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("HTTP {status} for {}", args.url);
-    }
-    let final_url = response.url().to_string();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
+fn header_value(headers: &HeaderMap, name: HeaderName) -> Option<String> {
+    headers
+        .get(name)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let body = response
-        .text()
-        .await
-        .with_context(|| "failed to read response body")?;
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
 
-    let format = args.format.to_ascii_lowercase();
-    let output = match format.as_str() {
-        "html" => body,
-        "text" => {
-            let extracted = extract::extract_with_options(&body, &final_url, args.main);
-            truncate_chars(extracted.text, args.max_chars)
+fn retry_backoff_delay(base_ms: u64, retry_index: u32) -> Duration {
+    let multiplier = 1u64.checked_shl(retry_index).unwrap_or(u64::MAX);
+    let delay_ms = base_ms.saturating_mul(multiplier).min(MAX_RETRY_DELAY_MS);
+    Duration::from_millis(delay_ms)
+}
+
+fn retry_after_delay(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(seconds))
+}
+
+fn is_retryable_request_error(err: &reqwest::Error) -> bool {
+    !err.is_builder() && !err.is_redirect()
+}
+
+async fn request_with_retries(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &HeaderMap,
+    cookie_header: Option<&HeaderValue>,
+    basic_auth: Option<(&str, &str)>,
+    retry: RetryConfig,
+    error_context: &str,
+) -> Result<FetchedPage> {
+    let max_retries = u32::from(retry.retries);
+    let mut retry_index = 0u32;
+
+    loop {
+        let request = build_http_request(client, url, headers, cookie_header, basic_auth);
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status();
+                let should_retry_status =
+                    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+                if should_retry_status && retry_index < max_retries {
+                    let delay = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        retry_after_delay(response.headers()).unwrap_or_else(|| {
+                            retry_backoff_delay(retry.base_delay_ms, retry_index)
+                        })
+                    } else {
+                        retry_backoff_delay(retry.base_delay_ms, retry_index)
+                    };
+                    drop(response);
+                    tokio::time::sleep(delay).await;
+                    retry_index += 1;
+                    continue;
+                }
+
+                let final_url = response.url().to_string();
+                let content_type =
+                    header_value(response.headers(), CONTENT_TYPE).unwrap_or_default();
+                let etag = header_value(response.headers(), ETAG);
+                let last_modified = header_value(response.headers(), LAST_MODIFIED);
+                let status_code = status.as_u16();
+
+                if status == reqwest::StatusCode::NOT_MODIFIED || !status.is_success() {
+                    return Ok(FetchedPage {
+                        status: status_code,
+                        content_type,
+                        final_url,
+                        etag,
+                        last_modified,
+                        body: String::new(),
+                    });
+                }
+
+                match response.text().await {
+                    Ok(body) => {
+                        return Ok(FetchedPage {
+                            status: status_code,
+                            content_type,
+                            final_url,
+                            etag,
+                            last_modified,
+                            body,
+                        });
+                    }
+                    Err(err) if retry_index < max_retries && is_retryable_request_error(&err) => {
+                        tokio::time::sleep(retry_backoff_delay(retry.base_delay_ms, retry_index))
+                            .await;
+                        retry_index += 1;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| "failed to read response body");
+                    }
+                }
+            }
+            Err(err) if retry_index < max_retries && is_retryable_request_error(&err) => {
+                tokio::time::sleep(retry_backoff_delay(retry.base_delay_ms, retry_index)).await;
+                retry_index += 1;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| error_context.to_string());
+            }
         }
-        "markdown" | "md" => {
-            let extracted = extract::extract_with_options(&body, &final_url, args.main);
-            truncate_chars(extracted.markdown, args.max_chars)
-        }
-        "json" => {
-            let extracted = extract::extract_with_options(&body, &final_url, args.main);
-            serde_json::to_string_pretty(&json!({
-                "url": args.url,
-                "final_url": final_url,
-                "status": status.as_u16(),
-                "content_type": content_type,
-                "extracted": extracted,
-            }))?
-        }
-        other => bail!("unsupported format {other:?}; expected markdown, text, html or json"),
-    };
-    Ok(output)
+    }
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 fn redirect_policy(max_redirects: u32) -> Policy {
@@ -365,6 +647,14 @@ mod tests {
         assert!(args.proxy.is_none());
         assert!(args.cookies.is_empty());
         assert!(args.basic_auth.is_none());
+        assert_eq!(args.retries, DEFAULT_RETRIES);
+        assert_eq!(args.retries, 2);
+        assert_eq!(args.retry_delay_ms, DEFAULT_RETRY_DELAY_MS);
+        assert_eq!(args.retry_delay_ms, 200);
+        assert!(args.cache_dir.is_none());
+        assert_eq!(args.cache_ttl, DEFAULT_CACHE_TTL_SECS);
+        assert_eq!(args.cache_ttl, 3600);
+        assert!(!args.no_cache);
     }
 
     #[test]
@@ -398,6 +688,76 @@ mod tests {
             assert!(
                 result.is_err(),
                 "--max-redirects {value} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_parses_retry_and_cache_options() {
+        let args = parse_fetch(&[
+            "--retries",
+            "10",
+            "--retry-delay-ms",
+            "25",
+            "--cache-dir",
+            "/tmp/lumen-cache",
+            "--cache-ttl",
+            "0",
+            "--no-cache",
+        ])
+        .expect("retry and cache options should parse");
+        assert_eq!(args.retries, 10);
+        assert_eq!(args.retry_delay_ms, 25);
+        assert_eq!(
+            args.cache_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/lumen-cache"))
+        );
+        assert_eq!(args.cache_ttl, 0);
+        assert!(args.no_cache);
+    }
+
+    #[test]
+    fn cli_rejects_invalid_retries() {
+        for value in ["11", "100", "-1", "many"] {
+            let result = parse_fetch(&["--retries", value]);
+            assert!(result.is_err(), "--retries {value} should be rejected");
+        }
+        let args = parse_fetch(&["--retries", "0"]).expect("zero retries should parse");
+        assert_eq!(args.retries, 0);
+    }
+
+    #[test]
+    fn retry_backoff_is_exponential_and_capped() {
+        assert_eq!(retry_backoff_delay(200, 0), Duration::from_millis(200));
+        assert_eq!(retry_backoff_delay(200, 1), Duration::from_millis(400));
+        assert_eq!(retry_backoff_delay(200, 2), Duration::from_millis(800));
+        assert_eq!(retry_backoff_delay(200, 3), Duration::from_millis(1600));
+        assert_eq!(retry_backoff_delay(200, 4), Duration::from_millis(2000));
+        assert_eq!(retry_backoff_delay(200, 63), Duration::from_millis(2000));
+        assert_eq!(retry_backoff_delay(5000, 0), Duration::from_millis(2000));
+        assert_eq!(retry_backoff_delay(1, 1), Duration::from_millis(2));
+        assert_eq!(retry_backoff_delay(0, 10), Duration::ZERO);
+    }
+
+    #[test]
+    fn retry_after_parses_whole_seconds() {
+        let mut headers = HeaderMap::new();
+        assert!(retry_after_delay(&headers).is_none());
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("7"));
+        assert_eq!(retry_after_delay(&headers), Some(Duration::from_secs(7)));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static(" 0 "));
+        assert_eq!(retry_after_delay(&headers), Some(Duration::ZERO));
+
+        for invalid in ["-1", "1.5", "later", ""] {
+            headers.insert(
+                RETRY_AFTER,
+                HeaderValue::from_str(invalid).expect("test header should be valid"),
+            );
+            assert!(
+                retry_after_delay(&headers).is_none(),
+                "Retry-After {invalid:?} should not parse as seconds"
             );
         }
     }
