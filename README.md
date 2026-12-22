@@ -20,8 +20,9 @@ Lightweight CLI for fetching web pages and extracting clean Markdown, text, HTML
 - Retry with exponential backoff for network errors, HTTP `429` and `5xx`; numeric `Retry-After` seconds are honored on `429`.
 - Optional on-disk response cache with TTL and conditional revalidation using `ETag` / `Last-Modified`.
 - Output formats: `markdown`, `text`, `html`, `json`.
+- Breadth-first `crawl` subcommand with depth/page limits, same-origin filtering, concurrency and `json`/`jsonl` reports.
 - DOM extraction: title, meta description, canonical, lang, headings, links, main text, Open Graph, Twitter Card and JSON-LD.
-- Markdown conversion for headings, paragraphs, lists, links, images, code, blockquotes.
+- Markdown conversion for headings, paragraphs, lists, links, images, code blocks with language hints, tables, blockquotes and horizontal rules.
 - Relative URL resolution against the final URL.
 - Optional `--main` mode that prefers `article`, `main` or `[role=main]` content.
 - Basic `robots.txt` support (`User-agent: *` / `lumenfetch`, `Disallow`).
@@ -56,6 +57,12 @@ cargo build --release
   --proxy socks5h://127.0.0.1:1080 \
   --basic-auth "user:pass" \
   --max-redirects 0
+
+# Crawl a site breadth-first and write a JSON report
+./target/release/lumenfetch crawl https://example.com --depth 2 --limit 50 --format json
+
+# Stream one page per line to stdout or save to a nested output file
+./target/release/lumenfetch crawl https://example.com --format jsonl --output reports/crawl.jsonl
 ```
 
 ## Options
@@ -139,6 +146,55 @@ The cached body and metadata are the raw HTTP response before extraction or outp
 - The key does not include auth, cookies or custom headers. Do not share a cache directory between personalized or authenticated requests; use `--no-cache` or a separate `--cache-dir` instead.
 - Cached bodies are decoded text; binary response bodies are not supported as output anyway.
 
+## Crawl
+
+`lumenfetch crawl <URL>` fetches the start page and follows links breadth-first, one depth level at a time. Each page is described by title, description, status, link count, word count and depth; HTML links are resolved against the final page URL.
+
+```bash
+lumenfetch crawl https://example.com --depth 2 --limit 50 --format json
+lumenfetch crawl https://example.com --depth 1 --format jsonl --output crawl.jsonl
+```
+
+| Option | Description |
+| --- | --- |
+| `--depth <N>` | Maximum link depth from the start URL, `0..=3` (default 1; `0` fetches only the start page) |
+| `--limit <N>` | Maximum number of pages to fetch, `1..=200` (default 20) |
+| `--allow-external` | Follow links to other origins; by default only links on the start URL's scheme, host and port are followed |
+| `--format <json\|jsonl>` | Report format (default `json`); `jsonl` writes one page object per line |
+| `--output <PATH>` | Write the report to `PATH` instead of stdout (parent directories are created) |
+| `--concurrency <N>` | Maximum concurrent requests, `1..=64` (default 4) |
+
+All HTTP options from `fetch` are also accepted, including `--timeout`, `--header`, `--cookie`, `--proxy`, `--basic-auth`, `--retries`, `--cache-dir` and `--obey-robots`.
+
+Behavior details:
+
+- URLs are normalized by removing fragments and deduplicated before fetching.
+- Non-HTTP(S) links and common non-page file extensions (images, archives, documents, audio/video) are skipped.
+- `robots.txt` is checked per origin when `--obey-robots` is enabled; disallowed URLs are reported with `skipped: "robots.txt"` and are not fetched.
+- Non-HTML responses are included in the report with `skipped: "non-html"` and do not contribute links.
+- Failed fetches or non-2xx responses are included as page entries with `error` set and are also listed in `errors`.
+- The page limit counts all attempted page entries, including skipped and failed ones.
+
+Example `json` report:
+
+```json
+{
+  "start_url": "https://example.com/",
+  "pages": [
+    {
+      "url": "https://example.com/",
+      "final_url": "https://example.com/",
+      "status": 200,
+      "title": "Example Domain",
+      "description": null,
+      "depth": 0,
+      "links_count": 1,
+      "word_count": 28
+    }
+  ]
+}
+```
+
 ## JSON output
 
 ```json
@@ -173,6 +229,7 @@ The cached body and metadata are the raw HTTP response before extraction or outp
 - Authentication is limited to HTTP Basic auth (`--basic-auth`).
 - `Retry-After` is parsed only as numeric seconds, not as an HTTP date.
 - The disk cache key is URL-only and does not vary by auth, cookies, headers or proxy; use `--no-cache` for personalized requests. It also ignores `Cache-Control`, `Expires` and `Vary`.
+- `crawl` does not execute JavaScript or parse `sitemap.xml`; it only follows links found in fetched HTML pages. Depth is capped at 3 and page count at 200 per run.
 
 ## Development
 
