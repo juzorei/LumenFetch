@@ -17,9 +17,10 @@ Lightweight CLI for fetching web pages and extracting clean Markdown, text, HTML
 
 - HTTP/HTTPS fetch with redirects, timeout, custom User-Agent and headers.
 - Output formats: `markdown`, `text`, `html`, `json`.
-- DOM extraction: title, meta description, canonical, lang, headings, links, main text.
+- DOM extraction: title, meta description, canonical, lang, headings, links, main text, Open Graph, Twitter Card and JSON-LD.
 - Markdown conversion for headings, paragraphs, lists, links, images, code, blockquotes.
 - Relative URL resolution against the final URL.
+- Optional `--main` mode that prefers `article`, `main` or `[role=main]` content.
 - Basic `robots.txt` support (`User-agent: *` / `lumenfetch`, `Disallow`).
 
 ## Quick start
@@ -44,6 +45,7 @@ cargo build --release
 | `--header "Name: value"` | Extra request header (repeatable) |
 | `--max-chars <N>` | Truncate markdown/text output |
 | `--obey-robots` | Respect basic robots.txt rules |
+| `--main` | Prefer article/main content for Markdown and text |
 
 ## JSON output
 
@@ -63,7 +65,10 @@ cargo build --release
     "text": "Example Domain ...",
     "links": [{"text": "More information...", "href": "https://iana.org/domains/example"}],
     "headings": [{"level": 1, "text": "Example Domain"}],
-    "word_count": 28
+    "word_count": 28,
+    "open_graph": {"og:title": "Example Domain"},
+    "twitter": {},
+    "json_ld": []
   }
 }
 ```
