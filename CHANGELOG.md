@@ -13,13 +13,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Retry/backoff support, response compression (`gzip`, `brotli`, `deflate`, `zstd`) and an on-disk HTTP cache with ETag/Last-Modified revalidation.
 - Proxy (HTTP/SOCKS), cookies, custom headers, Basic auth, redirect limits, `robots.txt` support and `--main` content selection.
 - Integration tests for crawl behavior, fetch output files, retries, compression and cache revalidation.
+- GitHub Actions release workflow that builds locked release binaries for Linux and Windows and publishes archives with SHA-256 checksums.
 
 ### Changed
 - Version bumped to 1.0.0.
 - Whitespace-only text nodes between block elements no longer create empty Markdown lines.
-- Empty output directories are created for file outputs instead of requiring them to exist.
+- Missing parent directories for `--output` files are created automatically instead of requiring them to exist.
 
 ## [0.1.0] - 2026-12-21
 
 ### Added
-- Initial fetch command with Markdown, text, HTML and JSON output, DOM extraction, Markdown conversion, timeouts, user agent, headers, retries, cache and proxy support.
+- Initial `fetch` command with Markdown, text, HTML and JSON output, DOM extraction, Markdown conversion, timeouts, custom User-Agent and extra request headers.

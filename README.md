@@ -10,7 +10,7 @@ Lightweight CLI for fetching web pages and extracting clean Markdown, text, HTML
 
 - Fast and tiny compared with a full browser.
 - Clean Markdown/text output for LLMs, RAG and terminal workflows.
-- Structured JSON with title, description, canonical URL, language, links and headings.
+- Structured JSON with title, description, canonical URL, language, links, headings, images, author, published time and reading time.
 - Single binary, no runtime dependencies.
 
 ## Features
@@ -21,20 +21,28 @@ Lightweight CLI for fetching web pages and extracting clean Markdown, text, HTML
 - Optional on-disk response cache with TTL and conditional revalidation using `ETag` / `Last-Modified`.
 - Output formats: `markdown`, `text`, `html`, `json`.
 - Breadth-first `crawl` subcommand with depth/page limits, same-origin filtering, concurrency and `json`/`jsonl` reports.
-- DOM extraction: title, meta description, canonical, lang, headings, links, images, author, published time, reading time, word count, main text, Open Graph, Twitter Card and JSON-LD.
+- DOM extraction: title, meta description, canonical, lang, headings, links, images, author, published time, reading time, word count, extracted text, Open Graph, Twitter Card and JSON-LD.
 - Markdown conversion for headings, paragraphs, nested ordered/unordered lists, links, images, code blocks with language hints, tables, blockquotes and horizontal rules.
 - Write `fetch` or `crawl` output directly to a file with `--output`, creating parent directories automatically.
 - Relative URL resolution against the final URL.
 - Optional `--main` mode that prefers `article`, `main` or `[role=main]` content.
 - Basic `robots.txt` support (`User-agent: *` / `lumenfetch`, `Disallow`).
 
-## Quick start
+## Installation
+
+Prebuilt archives are attached to [GitHub Releases](https://github.com/juzorei/LumenFetch/releases) for Linux (`x86_64-unknown-linux-gnu`, `.tar.gz`) and Windows (`x86_64-pc-windows-msvc`, `.zip`), together with a `lumenfetch-vX.Y.Z-SHA256SUMS.txt` checksum file. Extract the archive and place `lumenfetch` (or `lumenfetch.exe`) on your `PATH`.
+
+To build from source with a stable Rust toolchain:
 
 ```bash
 git clone https://github.com/juzorei/LumenFetch.git
 cd LumenFetch
-cargo build --release
+cargo build --release --locked
+```
 
+## Quick start
+
+```bash
 ./target/release/lumenfetch fetch https://example.com --format markdown
 ./target/release/lumenfetch fetch https://example.com --format json
 ./target/release/lumenfetch fetch https://example.com --format text --max-chars 500
@@ -84,7 +92,7 @@ cargo build --release
 | `--cache-dir <PATH>` | Enable the on-disk HTTP response cache in `PATH` (disabled when omitted) |
 | `--cache-ttl <SECONDS>` | Cache freshness lifetime in seconds (default 3600; `0` always revalidates) |
 | `--no-cache` | Disable the response cache even when `--cache-dir` is set |
-| `--max-chars <N>` | Truncate markdown/text output |
+| `--max-chars <N>` | Truncate markdown/text output to `N` characters (appends `…` when truncated; `0` disables truncation) |
 | `--output <PATH>` | Write output to `PATH` instead of stdout (parent directories are created; supported by `fetch` and `crawl`) |
 | `--obey-robots` | Respect basic robots.txt rules |
 | `--main` | Prefer article/main content for Markdown and text |
@@ -140,7 +148,7 @@ The cached body and metadata are the raw HTTP response before extraction or outp
 - If `--cache-ttl` is greater than `0` and the entry age is strictly less than the TTL, the cached response is used without a network request.
 - If `--cache-ttl 0` is set, or the cached entry is older than the TTL, the request is sent again with conditional headers when the cached entry has validators: `If-None-Match` from `ETag` and/or `If-Modified-Since` from `Last-Modified`. Validators are skipped if the user supplied `If-None-Match` or `If-Modified-Since` via `--header`.
 - On `304 Not Modified`, the cached body, status, final URL and content type are reused; `fetched_at` is refreshed and updated validators from the `304` response are stored.
-- On `200`, the response replaces the cached entry.
+- On any `2xx` response, the response replaces the cached entry.
 - If revalidation returns another non-success status, the command fails with the HTTP error and leaves the existing cache entry in place.
 
 ### Cache limitations
@@ -216,14 +224,14 @@ Example `json` report:
     "text": "Example Domain ...",
     "links": [{"text": "More information...", "href": "https://iana.org/domains/example"}],
     "headings": [{"level": 1, "text": "Example Domain"}],
+    "word_count": 28,
+    "open_graph": {"og:title": "Example Domain"},
+    "twitter": {},
+    "json_ld": [],
     "images": [],
     "author": null,
     "published_time": null,
-    "word_count": 28,
-    "reading_time_minutes": 1,
-    "open_graph": {"og:title": "Example Domain"},
-    "twitter": {},
-    "json_ld": []
+    "reading_time_minutes": 1
   }
 }
 ```
