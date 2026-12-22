@@ -17,6 +17,12 @@ pub struct Heading {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Image {
+    pub src: String,
+    pub alt: String,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Extracted {
     pub title: Option<String>,
@@ -31,6 +37,10 @@ pub struct Extracted {
     pub open_graph: BTreeMap<String, String>,
     pub twitter: BTreeMap<String, String>,
     pub json_ld: Vec<serde_json::Value>,
+    pub images: Vec<Image>,
+    pub author: Option<String>,
+    pub published_time: Option<String>,
+    pub reading_time_minutes: u32,
 }
 
 #[cfg(test)]
@@ -54,7 +64,10 @@ pub fn extract_with_options(html: &str, base_url: &str, main_only: bool) -> Extr
     let lang = select_attr(&document, "html", "lang");
 
     let links = extract_links(&document, base.as_ref());
+    let images = extract_images(&document, base.as_ref());
     let headings = extract_headings(&document);
+    let author = extract_author(&document);
+    let published_time = extract_published_time(&document);
     let open_graph = extract_meta_map(&document, "og:");
     let twitter = extract_meta_map(&document, "twitter:");
     let json_ld = extract_json_ld(&document);
@@ -94,6 +107,7 @@ pub fn extract_with_options(html: &str, base_url: &str, main_only: bool) -> Extr
         })
         .unwrap_or_default();
     let word_count = text.split_whitespace().count();
+    let reading_time_minutes = calculate_reading_time_minutes(word_count);
 
     Extracted {
         title,
@@ -108,6 +122,10 @@ pub fn extract_with_options(html: &str, base_url: &str, main_only: bool) -> Extr
         open_graph,
         twitter,
         json_ld,
+        images,
+        author,
+        published_time,
+        reading_time_minutes,
     }
 }
 
@@ -192,6 +210,116 @@ fn extract_links(document: &Html, base: Option<&Url>) -> Vec<Link> {
         }
     }
     links
+}
+
+fn extract_images(document: &Html, base: Option<&Url>) -> Vec<Image> {
+    let selector = Selector::parse("img").expect("valid selector");
+    let mut images = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for element in document.select(&selector) {
+        let raw_src = element
+            .value()
+            .attr("src")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                element
+                    .value()
+                    .attr("data-src")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            });
+        let Some(raw_src) = raw_src else {
+            continue;
+        };
+        let lowercase = raw_src.to_ascii_lowercase();
+        if lowercase.starts_with("data:") || lowercase.starts_with("javascript:") {
+            continue;
+        }
+        let src = resolve_url(base, raw_src);
+        if !seen.insert(src.clone()) {
+            continue;
+        }
+        let alt = element
+            .value()
+            .attr("alt")
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        images.push(Image { src, alt });
+    }
+    images
+}
+
+fn extract_author(document: &Html) -> Option<String> {
+    meta_content(document, "name", "author")
+        .or_else(|| meta_content(document, "property", "article:author"))
+}
+
+fn extract_published_time(document: &Html) -> Option<String> {
+    meta_content(document, "property", "article:published_time")
+        .or_else(|| meta_content(document, "property", "article:modified_time"))
+        .or_else(|| meta_content(document, "name", "date"))
+        .or_else(|| meta_itemprop_content(document, "datePublished"))
+        .or_else(|| {
+            let selector = Selector::parse("time[datetime]").ok()?;
+            document.select(&selector).find_map(|element| {
+                let value = element.value().attr("datetime")?.trim();
+                (!value.is_empty()).then(|| value.to_string())
+            })
+        })
+}
+
+fn meta_content(document: &Html, attr: &str, expected: &str) -> Option<String> {
+    let selector = Selector::parse("meta").expect("valid selector");
+    for element in document.select(&selector) {
+        let Some(candidate) = element.value().attr(attr) else {
+            continue;
+        };
+        if !candidate.trim().eq_ignore_ascii_case(expected) {
+            continue;
+        }
+        let Some(content) = element.value().attr("content") else {
+            continue;
+        };
+        let content = content.trim();
+        if !content.is_empty() {
+            return Some(content.to_string());
+        }
+    }
+    None
+}
+
+fn meta_itemprop_content(document: &Html, expected: &str) -> Option<String> {
+    let selector = Selector::parse("meta[itemprop]").expect("valid selector");
+    for element in document.select(&selector) {
+        let Some(itemprop) = element.value().attr("itemprop") else {
+            continue;
+        };
+        if !itemprop
+            .split_whitespace()
+            .any(|token| token.eq_ignore_ascii_case(expected))
+        {
+            continue;
+        }
+        let Some(content) = element.value().attr("content") else {
+            continue;
+        };
+        let content = content.trim();
+        if !content.is_empty() {
+            return Some(content.to_string());
+        }
+    }
+    None
+}
+
+fn calculate_reading_time_minutes(word_count: usize) -> u32 {
+    if word_count == 0 {
+        0
+    } else {
+        let minutes = word_count.div_ceil(200);
+        u32::try_from(minutes).unwrap_or(u32::MAX)
+    }
 }
 
 fn extract_headings(document: &Html) -> Vec<Heading> {
@@ -815,5 +943,231 @@ mod tests {
         assert!(!extracted.text.contains("Site navigation"));
         assert!(!extracted.text.contains("Footer text"));
         assert!(extracted.markdown.contains("# Article heading"));
+    }
+
+    #[test]
+    fn extracts_images_with_resolution_dedupe_and_fallbacks() {
+        let html = r#"
+            <html><body>
+              <img src="/img/logo.png" alt="  Logo  ">
+              <img src="https://example.test/img/logo.png" alt="Duplicate">
+              <img src="//cdn.example.test/banner.png" alt="Banner">
+              <img src="../photo.jpg">
+              <img src="" data-src="lazy.png" alt="Lazy">
+              <img data-src="/only-data-src.png" alt="Only data-src">
+              <img src="data:image/png;base64,AAAA" alt="Inline">
+              <img src="javascript:void(0)" alt="Script">
+              <img src="   ">
+              <img src="rel/path.svg" alt="Svg">
+            </body></html>
+        "#;
+        let extracted = extract(html, "https://example.test/blog/post/");
+        assert_eq!(
+            extracted.images,
+            vec![
+                Image {
+                    src: "https://example.test/img/logo.png".to_string(),
+                    alt: "Logo".to_string(),
+                },
+                Image {
+                    src: "https://cdn.example.test/banner.png".to_string(),
+                    alt: "Banner".to_string(),
+                },
+                Image {
+                    src: "https://example.test/blog/photo.jpg".to_string(),
+                    alt: String::new(),
+                },
+                Image {
+                    src: "https://example.test/blog/post/lazy.png".to_string(),
+                    alt: "Lazy".to_string(),
+                },
+                Image {
+                    src: "https://example.test/only-data-src.png".to_string(),
+                    alt: "Only data-src".to_string(),
+                },
+                Image {
+                    src: "https://example.test/blog/post/rel/path.svg".to_string(),
+                    alt: "Svg".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_author_from_meta_fallbacks() {
+        let by_name = extract(
+            r#"<html><head><meta name="author" content="  Alice  "></head><body>x</body></html>"#,
+            "https://example.test",
+        );
+        assert_eq!(by_name.author.as_deref(), Some("Alice"));
+
+        let by_property = extract(
+            r#"<html><head><meta property="article:author" content=" Bob "></head><body>x</body></html>"#,
+            "https://example.test",
+        );
+        assert_eq!(by_property.author.as_deref(), Some("Bob"));
+
+        let preferred = extract(
+            r#"<html><head><meta property="article:author" content="Bob"><meta name="author" content="Alice"></head><body>x</body></html>"#,
+            "https://example.test",
+        );
+        assert_eq!(preferred.author.as_deref(), Some("Alice"));
+
+        let empty_falls_back = extract(
+            r#"<html><head><meta name="author" content="   "><meta property="article:author" content=" Bob "></head><body>x</body></html>"#,
+            "https://example.test",
+        );
+        assert_eq!(empty_falls_back.author.as_deref(), Some("Bob"));
+
+        let missing = extract(
+            "<html><head></head><body>x</body></html>",
+            "https://example.test",
+        );
+        assert!(missing.author.is_none());
+    }
+
+    #[test]
+    fn extracts_published_time_in_priority_order() {
+        let cases = [
+            (
+                r#"<meta property="article:published_time" content=" 2026-01-02T03:04:05Z ">"#,
+                Some("2026-01-02T03:04:05Z"),
+            ),
+            (
+                r#"<meta property="article:modified_time" content="2026-01-03">"#,
+                Some("2026-01-03"),
+            ),
+            (
+                r#"<meta name="date" content="2026-01-04">"#,
+                Some("2026-01-04"),
+            ),
+            (
+                r#"<meta itemprop="datePublished" content="2026-01-05">"#,
+                Some("2026-01-05"),
+            ),
+            (
+                r#"<time datetime=" 2026-01-06 ">January 6</time>"#,
+                Some("2026-01-06"),
+            ),
+            ("", None),
+        ];
+        for (head, expected) in cases {
+            let html = format!("<html><head>{head}</head><body>x</body></html>");
+            let extracted = extract(&html, "https://example.test");
+            assert_eq!(
+                extracted.published_time.as_deref(),
+                expected,
+                "head: {head}"
+            );
+        }
+
+        let priority = extract(
+            r#"<html><head>
+              <meta property="article:modified_time" content="modified">
+              <meta name="date" content="date">
+              <meta property="article:published_time" content="published">
+            </head><body>x</body></html>"#,
+            "https://example.test",
+        );
+        assert_eq!(priority.published_time.as_deref(), Some("published"));
+
+        let empty_falls_back = extract(
+            r#"<html><head>
+              <meta property="article:published_time" content="  ">
+              <meta property="article:modified_time" content="modified">
+            </head><body>x</body></html>"#,
+            "https://example.test",
+        );
+        assert_eq!(empty_falls_back.published_time.as_deref(), Some("modified"));
+
+        let empty_time_falls_back = extract(
+            r#"<html><head></head><body>
+              <time datetime="  ">Empty</time>
+              <time datetime="2026-02-03">Fallback</time>
+            </body></html>"#,
+            "https://example.test",
+        );
+        assert_eq!(
+            empty_time_falls_back.published_time.as_deref(),
+            Some("2026-02-03")
+        );
+    }
+
+    #[test]
+    fn computes_reading_time_minutes() {
+        assert_eq!(calculate_reading_time_minutes(0), 0);
+        assert_eq!(calculate_reading_time_minutes(1), 1);
+        assert_eq!(calculate_reading_time_minutes(199), 1);
+        assert_eq!(calculate_reading_time_minutes(200), 1);
+        assert_eq!(calculate_reading_time_minutes(201), 2);
+        assert_eq!(calculate_reading_time_minutes(400), 2);
+        assert_eq!(calculate_reading_time_minutes(401), 3);
+
+        let empty = extract("<html><body></body></html>", "https://example.test");
+        assert_eq!(empty.word_count, 0);
+        assert_eq!(empty.reading_time_minutes, 0);
+
+        let words = (0..201).map(|_| "word").collect::<Vec<_>>().join(" ");
+        let html = format!("<html><body><p>{words}</p></body></html>");
+        let extracted = extract(&html, "https://example.test");
+        assert_eq!(extracted.word_count, 201);
+        assert_eq!(extracted.reading_time_minutes, 2);
+    }
+
+    #[test]
+    fn serializes_new_and_existing_extraction_fields_to_json() {
+        let html = r#"
+            <html lang="en"><head>
+              <title>JSON Page</title>
+              <meta name="description" content="Desc">
+              <meta name="author" content="Alice">
+              <meta property="article:published_time" content="2026-01-02T03:04:05Z">
+            </head><body>
+              <h1>Heading</h1>
+              <p>One two three.</p>
+              <img src="/a.png" alt="A">
+              <img src="/a.png" alt="duplicate">
+              <img src="/b.png" alt="B">
+            </body></html>
+        "#;
+        let extracted = extract(html, "https://example.test/page");
+        let value = serde_json::to_value(&extracted).expect("extracted should serialize");
+        assert_eq!(value["title"], "JSON Page");
+        assert_eq!(value["description"], "Desc");
+        assert_eq!(value["lang"], "en");
+        assert_eq!(value["word_count"], 4);
+        assert_eq!(value["author"], "Alice");
+        assert_eq!(value["published_time"], "2026-01-02T03:04:05Z");
+        assert_eq!(value["reading_time_minutes"], 1);
+        assert_eq!(
+            value["images"],
+            serde_json::json!([
+                {"src": "https://example.test/a.png", "alt": "A"},
+                {"src": "https://example.test/b.png", "alt": "B"}
+            ])
+        );
+        for key in [
+            "canonical",
+            "markdown",
+            "text",
+            "links",
+            "headings",
+            "open_graph",
+            "twitter",
+            "json_ld",
+        ] {
+            assert!(value.get(key).is_some(), "missing field {key}");
+        }
+        assert!(value["canonical"].is_null());
+
+        let minimal = extract(
+            "<html><body><p>text</p></body></html>",
+            "https://example.test",
+        );
+        let value = serde_json::to_value(&minimal).expect("minimal extracted should serialize");
+        assert!(value["author"].is_null());
+        assert!(value["published_time"].is_null());
+        assert_eq!(value["images"], serde_json::json!([]));
+        assert_eq!(value["reading_time_minutes"], 1);
     }
 }
