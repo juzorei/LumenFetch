@@ -468,6 +468,13 @@ async fn crawl(args: CrawlArgs) -> Result<()> {
         _ => unreachable!("format was validated above"),
     };
     if let Some(path) = args.output.as_deref() {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create output directory {}", parent.display())
+                })?;
+            }
+        }
         std::fs::write(path, &output)
             .with_context(|| format!("failed to write output to {}", path.display()))?;
     } else {
