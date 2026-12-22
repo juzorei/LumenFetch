@@ -15,7 +15,7 @@ Lightweight CLI for fetching web pages and extracting clean Markdown, text, HTML
 
 ## Features
 
-- HTTP/HTTPS fetch with redirects, timeout, custom User-Agent and headers.
+- HTTP/HTTPS fetch with configurable redirect limit, timeout, custom User-Agent, headers, cookies, Basic auth and HTTP(S)/SOCKS proxy.
 - Output formats: `markdown`, `text`, `html`, `json`.
 - DOM extraction: title, meta description, canonical, lang, headings, links, main text, Open Graph, Twitter Card and JSON-LD.
 - Markdown conversion for headings, paragraphs, lists, links, images, code, blockquotes.
@@ -33,6 +33,18 @@ cargo build --release
 ./target/release/lumenfetch fetch https://example.com --format markdown
 ./target/release/lumenfetch fetch https://example.com --format json
 ./target/release/lumenfetch fetch https://example.com --format text --max-chars 500
+
+# Through an HTTP proxy with cookies and a custom redirect limit
+./target/release/lumenfetch fetch https://example.com \
+  --proxy http://127.0.0.1:8080 \
+  --cookie "session=abc; theme=dark" \
+  --max-redirects 5
+
+# Through a SOCKS5 proxy with Basic auth and redirects disabled
+./target/release/lumenfetch fetch https://example.com \
+  --proxy socks5h://127.0.0.1:1080 \
+  --basic-auth "user:pass" \
+  --max-redirects 0
 ```
 
 ## Options
@@ -43,6 +55,10 @@ cargo build --release
 | `--timeout <SECONDS>` | HTTP timeout (default 30) |
 | `--user-agent <UA>` | Custom User-Agent |
 | `--header "Name: value"` | Extra request header (repeatable) |
+| `--cookie "name=value; name2=value2"` | Cookie header value (repeatable; multiple values are joined with `; `) |
+| `--proxy <URL>` | HTTP(S) or SOCKS proxy: `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://` |
+| `--max-redirects <N>` | Maximum redirects to follow, `0..=20` (default 10; `0` disables redirects) |
+| `--basic-auth <USER:PASS>` | Send HTTP Basic authentication credentials |
 | `--max-chars <N>` | Truncate markdown/text output |
 | `--obey-robots` | Respect basic robots.txt rules |
 | `--main` | Prefer article/main content for Markdown and text |
@@ -76,7 +92,10 @@ cargo build --release
 ## Limitations
 
 - No JavaScript execution or CDP/Playwright compatibility.
-- No cookies, proxy, cache or authentication handling yet.
+- Cookies are sent only as explicit `--cookie` request headers; there is no persistent cookie jar or `Set-Cookie` handling.
+- One explicit proxy URL per request; PAC files and system proxy auto-detection are not supported.
+- Authentication is limited to HTTP Basic auth (`--basic-auth`).
+- No response cache.
 
 ## Development
 
