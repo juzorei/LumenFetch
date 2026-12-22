@@ -253,24 +253,46 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
                     out.push('\n');
                 }
                 "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "aside"
-                | "figure" | "figcaption" | "table" | "thead" | "tbody" | "tr" => {
+                | "figure" | "figcaption" | "thead" | "tbody" | "tr" => {
                     ensure_newline(out);
                     render_children(node.children(), out, base);
                     ensure_newline(out);
                 }
+                "table" => {
+                    if !try_render_markdown_table(node, out, base) {
+                        ensure_newline(out);
+                        let mut raw = String::new();
+                        collect_visible_text(node, &mut raw);
+                        out.push_str(collapse_whitespace(&raw).trim());
+                        out.push('\n');
+                        ensure_newline(out);
+                    }
+                }
+                "td" | "th" => {
+                    // Reached only when a table could not be rendered as Markdown.
+                    render_children(node.children(), out, base);
+                    out.push(' ');
+                }
                 "ul" | "ol" => {
                     ensure_newline(out);
                     let ordered = tag == "ol";
-                    let mut index = 0usize;
+                    let mut index = if ordered {
+                        element
+                            .attr("start")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(1)
+                    } else {
+                        0
+                    };
                     for child in node.children() {
                         if let Some(element) = child.value().as_element() {
                             if element.name() != "li" {
                                 continue;
                             }
-                            index += 1;
                             ensure_newline(out);
                             if ordered {
                                 out.push_str(&format!("{index}. "));
+                                index += 1;
                             } else {
                                 out.push_str("- ");
                             }
@@ -298,10 +320,26 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
                 }
                 "pre" => {
                     ensure_blank_line(out);
+                    let language = element_language(element).or_else(|| {
+                        node.children().find_map(|child| {
+                            let child_element = child.value().as_element()?;
+                            (child_element.name() == "code")
+                                .then(|| element_language(child_element))
+                                .flatten()
+                        })
+                    });
                     let code = collect_text(node);
-                    out.push_str("```\n");
-                    out.push_str(code.trim_matches('\n'));
-                    out.push_str("\n```\n");
+                    let code = code.trim_matches('\n');
+                    let fence = code_fence(code);
+                    out.push_str(&fence);
+                    if let Some(language) = language {
+                        out.push_str(&language);
+                    }
+                    out.push('\n');
+                    out.push_str(code);
+                    out.push('\n');
+                    out.push_str(&fence);
+                    out.push('\n');
                 }
                 "code" => {
                     out.push('`');
@@ -317,6 +355,15 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
                     out.push('*');
                     render_children(node.children(), out, base);
                     out.push('*');
+                }
+                "del" | "s" => {
+                    out.push_str("~~");
+                    render_children(node.children(), out, base);
+                    out.push_str("~~");
+                }
+                "hr" => {
+                    ensure_blank_line(out);
+                    out.push_str("---\n");
                 }
                 "a" => {
                     let href = element
@@ -349,6 +396,135 @@ fn render_node(node: NodeRef<'_, Node>, out: &mut String, base: Option<&Url>) {
         }
         _ => {}
     }
+}
+
+fn element_language(element: &scraper::node::Element) -> Option<String> {
+    let class = element.attr("class")?;
+    for token in class.split_whitespace() {
+        let language = token
+            .strip_prefix("language-")
+            .or_else(|| token.strip_prefix("lang-"));
+        if let Some(language) = language {
+            let language = language.trim();
+            if !language.is_empty()
+                && !language.contains('`')
+                && !language.chars().any(char::is_whitespace)
+            {
+                return Some(language.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn code_fence(code: &str) -> String {
+    let mut longest_run = 0usize;
+    let mut current_run = 0usize;
+    for ch in code.chars() {
+        if ch == '`' {
+            current_run += 1;
+            longest_run = longest_run.max(current_run);
+        } else {
+            current_run = 0;
+        }
+    }
+    "`".repeat(longest_run.max(2) + 1)
+}
+
+fn try_render_markdown_table(
+    node: NodeRef<'_, Node>,
+    out: &mut String,
+    base: Option<&Url>,
+) -> bool {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    if !collect_table_rows(node, &mut rows, base) || rows.is_empty() {
+        return false;
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return false;
+    }
+    ensure_blank_line(out);
+    push_table_row(out, &rows[0], columns);
+    out.push('|');
+    for _ in 0..columns {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+    for row in &rows[1..] {
+        push_table_row(out, row, columns);
+    }
+    true
+}
+
+fn collect_table_rows(
+    node: NodeRef<'_, Node>,
+    rows: &mut Vec<Vec<String>>,
+    base: Option<&Url>,
+) -> bool {
+    for child in node.children() {
+        let Some(element) = child.value().as_element() else {
+            continue;
+        };
+        match element.name() {
+            "thead" | "tbody" | "tfoot" => {
+                if !collect_table_rows(child, rows, base) {
+                    return false;
+                }
+            }
+            "tr" => {
+                let mut cells = Vec::new();
+                for cell in child.children() {
+                    let Some(cell_element) = cell.value().as_element() else {
+                        continue;
+                    };
+                    if !matches!(cell_element.name(), "th" | "td") {
+                        continue;
+                    }
+                    if cell_element.attr("colspan").is_some()
+                        || cell_element.attr("rowspan").is_some()
+                        || contains_table_descendant(cell)
+                    {
+                        return false;
+                    }
+                    let mut raw = String::new();
+                    render_children(cell.children(), &mut raw, base);
+                    cells.push(markdown_table_cell(&raw));
+                }
+                if cells.is_empty() {
+                    return false;
+                }
+                rows.push(cells);
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn contains_table_descendant(node: NodeRef<'_, Node>) -> bool {
+    node.children().any(|child| {
+        child
+            .value()
+            .as_element()
+            .is_some_and(|element| element.name() == "table" || contains_table_descendant(child))
+    })
+}
+
+fn markdown_table_cell(raw: &str) -> String {
+    collapse_whitespace(raw).trim().replace('|', "\\|")
+}
+
+fn push_table_row(out: &mut String, cells: &[String], columns: usize) {
+    out.push('|');
+    for column in 0..columns {
+        out.push(' ');
+        if let Some(cell) = cells.get(column) {
+            out.push_str(cell);
+        }
+        out.push_str(" |");
+    }
+    out.push('\n');
 }
 
 fn collect_text(node: NodeRef<'_, Node>) -> String {
@@ -536,6 +712,78 @@ mod tests {
     #[test]
     fn collapses_whitespace() {
         assert_eq!(collapse_whitespace("a   b\n\tc "), "a b c ");
+    }
+
+    #[test]
+    fn renders_simple_tables_as_markdown_and_escapes_pipes() {
+        let html = r#"
+            <html><body>
+              <table>
+                <thead><tr><th>Name</th><th>Role</th></tr></thead>
+                <tbody>
+                  <tr><td>Alice</td><td>Engineer</td></tr>
+                  <tr><td>Bob</td><td>A | B</td></tr>
+                </tbody>
+              </table>
+              <table>
+                <tr><td>One</td><td>Two</td></tr>
+                <tr><td>Three</td></tr>
+              </table>
+            </body></html>
+        "#;
+        let extracted = extract(html, "https://example.test");
+        assert!(extracted.markdown.contains("| Name | Role |"));
+        assert!(extracted.markdown.contains("| --- | --- |"));
+        assert!(extracted.markdown.contains("| Alice | Engineer |"));
+        assert!(extracted.markdown.contains("| Bob | A \\| B |"));
+        assert!(extracted.markdown.contains("| One | Two |"));
+        assert!(extracted.markdown.contains("| Three |  |"));
+    }
+
+    #[test]
+    fn complex_tables_fall_back_to_text() {
+        let html = r#"
+            <html><body>
+              <table>
+                <tr><th colspan="2">Header</th></tr>
+                <tr><td>Alpha</td><td>Beta</td></tr>
+              </table>
+              <table>
+                <tr><td>Outer<table><tr><td>Inner</td></tr></table></td></tr>
+              </table>
+            </body></html>
+        "#;
+        let extracted = extract(html, "https://example.test");
+        assert!(!extracted.markdown.contains("| --- |"));
+        assert!(extracted.markdown.contains("Header"));
+        assert!(extracted.markdown.contains("Alpha"));
+        assert!(extracted.markdown.contains("Beta"));
+        assert!(extracted.markdown.contains("Outer"));
+        assert!(extracted.markdown.contains("Inner"));
+    }
+
+    #[test]
+    fn renders_code_language_del_hr_and_ordered_list_start() {
+        let html = r#"
+            <html><body>
+              <pre><code class="language-rust">fn main() {}</code></pre>
+              <pre><code class="lang-python">print("hi")</code></pre>
+              <pre>plain | code</pre>
+              <p>Old <del>removed</del> and <s>struck</s>.</p>
+              <hr>
+              <ol start="3"><li>Three</li><li>Four</li></ol>
+            </body></html>
+        "#;
+        let extracted = extract(html, "https://example.test");
+        assert!(extracted.markdown.contains("```rust\nfn main() {}\n```"));
+        assert!(extracted.markdown.contains("```python\nprint(\"hi\")\n```"));
+        assert!(extracted.markdown.contains("```\nplain | code\n```"));
+        assert!(extracted
+            .markdown
+            .contains("Old ~~removed~~ and ~~struck~~."));
+        assert!(extracted.markdown.lines().any(|line| line == "---"));
+        assert!(extracted.markdown.contains("3. Three"));
+        assert!(extracted.markdown.contains("4. Four"));
     }
 
     #[test]
