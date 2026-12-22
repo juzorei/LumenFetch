@@ -11,7 +11,7 @@ use reqwest::redirect::Policy;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Semaphore};
@@ -123,6 +123,9 @@ struct FetchArgs {
     /// Prefer article/main content for markdown and text.
     #[arg(long)]
     main: bool,
+    /// Write output to PATH instead of stdout.
+    #[arg(long)]
+    output: Option<PathBuf>,
     #[command(flatten)]
     http: HttpArgs,
 }
@@ -412,14 +415,32 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Fetch(args) => {
+            let output_path = args.output.clone();
             let output = fetch(args).await?;
-            print!("{output}");
-            if !output.ends_with('\n') {
-                println!();
+            if let Some(path) = output_path {
+                write_output_file(&path, &output)?;
+            } else {
+                print!("{output}");
+                if !output.ends_with('\n') {
+                    println!();
+                }
             }
         }
         Command::Crawl(args) => crawl(args).await?,
     }
+    Ok(())
+}
+
+fn write_output_file(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create output directory {}", parent.display())
+            })?;
+        }
+    }
+    std::fs::write(path, contents)
+        .with_context(|| format!("failed to write output to {}", path.display()))?;
     Ok(())
 }
 
@@ -468,15 +489,7 @@ async fn crawl(args: CrawlArgs) -> Result<()> {
         _ => unreachable!("format was validated above"),
     };
     if let Some(path) = args.output.as_deref() {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create output directory {}", parent.display())
-                })?;
-            }
-        }
-        std::fs::write(path, &output)
-            .with_context(|| format!("failed to write output to {}", path.display()))?;
+        write_output_file(path, &output)?;
     } else {
         print!("{output}");
         if !output.is_empty() && !output.ends_with('\n') {
@@ -1068,6 +1081,8 @@ mod tests {
     #[test]
     fn cli_http_option_defaults() {
         let args = parse_fetch(&[]).expect("default args should parse");
+        assert!(!args.main);
+        assert!(args.output.is_none());
         assert_eq!(args.http.max_redirects, DEFAULT_MAX_REDIRECTS);
         assert_eq!(args.http.max_redirects, 10);
         assert!(args.http.proxy.is_none());
@@ -1105,6 +1120,24 @@ mod tests {
 
         let upper = parse_fetch(&["--max-redirects", "20"]).expect("20 should be accepted");
         assert_eq!(upper.http.max_redirects, 20);
+    }
+
+    #[test]
+    fn cli_parses_fetch_output_option() {
+        let args = parse_fetch(&["--output", "reports/nested/page.md"])
+            .expect("fetch output option should parse");
+        assert_eq!(
+            args.output.as_deref(),
+            Some(std::path::Path::new("reports/nested/page.md"))
+        );
+
+        let args = parse_fetch(&["--format", "json", "--output", "out.json"])
+            .expect("fetch output option should parse with format");
+        assert_eq!(args.format, "json");
+        assert_eq!(
+            args.output.as_deref(),
+            Some(std::path::Path::new("out.json"))
+        );
     }
 
     #[test]

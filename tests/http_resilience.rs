@@ -430,6 +430,68 @@ async fn fetch_without_cache_dir_does_not_send_conditional_headers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_output_writes_markdown_to_nested_path_without_stdout() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(html_response(HTML_V1))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir should be created");
+    let output_path = dir.path().join("nested").join("reports").join("page.md");
+    let url = format!("{}/page", server.uri());
+    let output = run_fetch([
+        "--format",
+        "markdown",
+        "--output",
+        output_path.to_str().expect("temp path should be UTF-8"),
+        url.as_str(),
+    ]);
+
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    assert!(
+        stdout(&output).is_empty(),
+        "stdout should be empty when --output is used"
+    );
+    let written = std::fs::read_to_string(&output_path).expect("output file should be created");
+    assert!(written.contains("# Cached heading"));
+    assert!(written.contains("**cache**"));
+    assert!(written.contains(&format!("[next]({}/next)", server.uri())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_output_writes_json_without_stdout() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(html_response(HTML_V1))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir should be created");
+    let output_path = dir.path().join("page.json");
+    let url = format!("{}/page.json", server.uri());
+    let output = run_fetch([
+        "--format",
+        "json",
+        "--output",
+        output_path.to_str().expect("temp path should be UTF-8"),
+        url.as_str(),
+    ]);
+
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    assert!(stdout(&output).is_empty());
+    let written = std::fs::read(&output_path).expect("output file should be created");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&written).expect("written output should be valid JSON");
+    assert_eq!(parsed["status"].as_u64(), Some(200));
+    assert_eq!(parsed["extracted"]["title"].as_str(), Some("Cache Page"));
+    assert!(parsed["extracted"]["markdown"]
+        .as_str()
+        .expect("markdown should be a string")
+        .contains("# Cached heading"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advertises_compression_encodings() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
