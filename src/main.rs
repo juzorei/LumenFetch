@@ -347,4 +347,170 @@ mod tests {
         assert_eq!(truncate_chars("abc".into(), Some(10)), "abc");
         assert_eq!(truncate_chars("abc".into(), None), "abc");
     }
+
+    fn parse_fetch(extra: &[&str]) -> std::result::Result<FetchArgs, clap::Error> {
+        let mut argv = vec!["lumenfetch", "fetch", "https://example.com"];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv)?;
+        match cli.command {
+            Command::Fetch(args) => Ok(args),
+        }
+    }
+
+    #[test]
+    fn cli_http_option_defaults() {
+        let args = parse_fetch(&[]).expect("default args should parse");
+        assert_eq!(args.max_redirects, DEFAULT_MAX_REDIRECTS);
+        assert_eq!(args.max_redirects, 10);
+        assert!(args.proxy.is_none());
+        assert!(args.cookies.is_empty());
+        assert!(args.basic_auth.is_none());
+    }
+
+    #[test]
+    fn cli_parses_http_client_options() {
+        let args = parse_fetch(&[
+            "--proxy",
+            " socks5://127.0.0.1:1080 ",
+            "--cookie",
+            "session=abc",
+            "--cookie",
+            "theme=dark",
+            "--max-redirects",
+            "0",
+            "--basic-auth",
+            "alice:secret",
+        ])
+        .expect("http client options should parse");
+        assert_eq!(args.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(args.cookies, vec!["session=abc", "theme=dark"]);
+        assert_eq!(args.max_redirects, 0);
+        assert_eq!(args.basic_auth.as_deref(), Some("alice:secret"));
+
+        let upper = parse_fetch(&["--max-redirects", "20"]).expect("20 should be accepted");
+        assert_eq!(upper.max_redirects, 20);
+    }
+
+    #[test]
+    fn cli_rejects_invalid_max_redirects() {
+        for value in ["21", "100", "-1", "many"] {
+            let result = parse_fetch(&["--max-redirects", value]);
+            assert!(
+                result.is_err(),
+                "--max-redirects {value} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_rejects_invalid_proxy_cookie_and_basic_auth() {
+        for proxy in ["", "   ", "not a url", "http://", "ftp://127.0.0.1:21"] {
+            let result = parse_fetch(&["--proxy", proxy]);
+            assert!(result.is_err(), "--proxy {proxy:?} should be rejected");
+        }
+        for cookie in ["", "   ", "missing-equals"] {
+            let result = parse_fetch(&["--cookie", cookie]);
+            assert!(result.is_err(), "--cookie {cookie:?} should be rejected");
+        }
+        for auth in ["", "   ", "user-without-password", ":password"] {
+            let result = parse_fetch(&["--basic-auth", auth]);
+            assert!(result.is_err(), "--basic-auth {auth:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn parse_proxy_accepts_supported_schemes() {
+        for proxy in [
+            "http://127.0.0.1:8080",
+            "https://proxy.example.com:8443",
+            "socks4://127.0.0.1:1080",
+            "socks4a://127.0.0.1:1080",
+            "socks5://127.0.0.1:1080",
+            "socks5h://127.0.0.1:1080",
+            "  http://user:pass@127.0.0.1:3128  ",
+        ] {
+            assert!(parse_proxy(proxy).is_ok(), "proxy {proxy:?} should parse");
+        }
+    }
+
+    #[test]
+    fn parse_proxy_rejects_invalid_values() {
+        assert!(parse_proxy("").is_err());
+        assert!(parse_proxy("   ").is_err());
+        assert!(parse_proxy("127.0.0.1:8080").is_err());
+        let Err(err) = parse_proxy("ftp://127.0.0.1:21") else {
+            panic!("ftp proxy should be rejected");
+        };
+        let err = err.to_string();
+        assert!(
+            err.contains("unsupported proxy scheme"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn cookie_header_joins_repeated_values() {
+        assert!(build_cookie_header(&[])
+            .expect("empty list is valid")
+            .is_none());
+
+        let single = build_cookie_header(&["session=abc".to_string()])
+            .expect("single cookie should build")
+            .expect("header should be present");
+        assert_eq!(single.to_str().unwrap(), "session=abc");
+
+        let many = build_cookie_header(&[
+            " session=abc ".to_string(),
+            "theme=dark".to_string(),
+            "a=1; b=2".to_string(),
+        ])
+        .expect("multiple cookies should build")
+        .expect("header should be present");
+        assert_eq!(many.to_str().unwrap(), "session=abc; theme=dark; a=1; b=2");
+    }
+
+    #[test]
+    fn cookie_header_rejects_invalid_values() {
+        for values in [
+            vec!["".to_string()],
+            vec!["   ".to_string()],
+            vec!["no-equals-sign".to_string()],
+            vec!["ok=1".to_string(), "".to_string()],
+            vec!["bad=line\nbreak".to_string()],
+            vec!["bad=carriage\rreturn".to_string()],
+        ] {
+            assert!(
+                build_cookie_header(&values).is_err(),
+                "cookies {values:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn basic_auth_splits_user_and_password() {
+        assert_eq!(
+            parse_basic_auth("alice:secret").unwrap(),
+            ("alice", "secret")
+        );
+        assert_eq!(
+            parse_basic_auth(" alice:secret ").unwrap(),
+            ("alice", "secret")
+        );
+        assert_eq!(parse_basic_auth("alice:").unwrap(), ("alice", ""));
+        assert_eq!(parse_basic_auth("alice:pa:ss").unwrap(), ("alice", "pa:ss"));
+
+        for auth in [
+            "",
+            "   ",
+            "alice",
+            ":secret",
+            "alice\n:secret",
+            "alice:sec\nret",
+        ] {
+            assert!(
+                parse_basic_auth(auth).is_err(),
+                "auth {auth:?} should be rejected"
+            );
+        }
+    }
 }
