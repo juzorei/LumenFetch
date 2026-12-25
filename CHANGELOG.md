@@ -3,6 +3,16 @@
 All notable changes to LumenFetch are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- Share one timeout across redirects and body reads per attempt. Follow UTF-8 `Location` headers for pages and `robots.txt`.
+- Ignore URL fragments when looking up cached pages and revalidating them.
+- Reuse a cached body on HTTP 304 only when the request validated that version at the same final URL. Compare single ETags weakly and reject unrelated or ambiguous validators without changing the cache.
+- Decode HTTP charsets, including Windows-1251, before extraction and caching. Refetch unversioned entries to replace incorrectly decoded text.
+- Enforce `--obey-robots` and crawl origin restrictions at each redirect. Keep page credentials and extra headers off foreign origins and robots requests.
+- Invalidate stale entries when `crawl` receives a successful non-HTML response without reading or caching its body. `fetch` still accepts non-HTML responses.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added

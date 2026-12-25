@@ -80,7 +80,7 @@ cargo build --release --locked
 | Option | Description |
 | --- | --- |
 | `--format <markdown\|text\|html\|json>` | Output format (default `markdown`) |
-| `--timeout <SECONDS>` | HTTP timeout (default 30) |
+| `--timeout <SECONDS>` | HTTP timeout per attempt, including redirects and body reads (default 30) |
 | `--user-agent <UA>` | Custom User-Agent |
 | `--header "Name: value"` | Extra request header (repeatable) |
 | `--cookie "name=value; name2=value2"` | Cookie header value (repeatable; multiple values are joined with `; `) |
@@ -97,9 +97,17 @@ cargo build --release --locked
 | `--obey-robots` | Respect basic robots.txt rules |
 | `--main` | Prefer article/main content for Markdown and text |
 
-## Compression
+## Redirects and robots.txt
 
-The HTTP client advertises `gzip`, `brotli`, `deflate` and `zstd` via `Accept-Encoding` and transparently decompresses matching responses. Compression applies to normal fetches, robots.txt requests, retries and cache revalidations. The cache stores the decoded response body, so extraction and formatting see plain text/HTML.
+`fetch` follows HTTP(S) redirects up to `--max-redirects`. `crawl` applies its origin policy before contacting each destination, including redirects from the start page. Extra `--header` values, cookies and Basic auth are sent only to the start origin and are dropped for the rest of a redirect chain once it leaves that origin.
+
+Page and `robots.txt` requests accept UTF-8 `Location` headers. Each redirect chain shares one `--timeout` budget, including the final body read. Waiting for an origin's `robots.txt` does not consume the page's budget. A retry starts a new budget after the backoff delay.
+
+With `--obey-robots`, LumenFetch checks the path at each hop against that origin's rules. Requests for `robots.txt` use the configured User-Agent, proxy, redirect limit and crawl scope, but no page credentials, extra headers or recursive robots checks. Missing or unreadable rules are treated as empty.
+
+## Compression and character encoding
+
+The HTTP client advertises `gzip`, `brotli`, `deflate` and `zstd` via `Accept-Encoding` and transparently decompresses matching responses. Compression applies to normal fetches, robots.txt requests, retries and cache revalidations. Text is decoded using the HTTP `Content-Type` charset (including `windows-1251`), with UTF-8 as the default. Extraction and cache reads use that decoded text.
 
 ## Retries and backoff
 
@@ -129,10 +137,11 @@ Pass `--cache-dir <PATH>` to store successful (`2xx`) GET responses on disk. Wit
 
 ### Cache key and storage
 
-The cache key is the SHA-256 hex digest of the uppercase HTTP method, a newline, and the normalized URL. Since the CLI only issues `GET` requests, the key effectively depends only on the URL. It does **not** vary by request headers, cookies, Basic auth credentials, proxy, or output format.
+The cache key is the SHA-256 hex digest of the uppercase HTTP method, a newline, and the normalized URL without its fragment. For example, `/page` and `/page#section` share a cached body and validators. Since the CLI only issues `GET` requests, the key effectively depends only on the URL. It does **not** vary by request headers, cookies, Basic auth credentials, proxy, or output format.
 
 Each entry is stored as `<key>.json` and contains:
 
+- `version` (cache format, currently `2`)
 - `status`
 - `content_type`
 - `final_url`
@@ -141,14 +150,16 @@ Each entry is stored as `<key>.json` and contains:
 - `fetched_at` (Unix seconds)
 - `body`
 
-The cached body and metadata are the raw HTTP response before extraction or output formatting. Because of this, the same cached entry works for `markdown`, `text`, `html` and `json` output. Writes use a temporary file plus rename so readers do not observe partial entries. Cache I/O errors are best-effort and do not fail the fetch, and malformed cache files are treated as cache misses.
+The cached body is decoded text before extraction or output formatting, so the same entry works for `markdown`, `text`, `html` and `json`. Unversioned entries may contain incorrectly decoded text. LumenFetch ignores them and their validators, even when fresh, and replaces them on the next cacheable response.
+
+Writes use a temporary file plus rename so readers do not observe partial entries. Cache I/O errors are best-effort and do not fail the fetch. Malformed files and unsupported cache versions are treated as cache misses.
 
 ### Freshness and revalidation
 
-- If `--cache-ttl` is greater than `0` and the entry age is strictly less than the TTL, the cached response is used without a network request.
-- If `--cache-ttl 0` is set, or the cached entry is older than the TTL, the request is sent again with conditional headers when the cached entry has validators: `If-None-Match` from `ETag` and/or `If-Modified-Since` from `Last-Modified`. Validators are skipped if the user supplied `If-None-Match` or `If-Modified-Since` via `--header`.
-- On `304 Not Modified`, the cached body, status, final URL and content type are reused; `fetched_at` is refreshed and updated validators from the `304` response are stored.
-- On any `2xx` response, the response replaces the cached entry.
+- If `--cache-ttl` is greater than `0` and the entry age is strictly less than the TTL, the cached response is used without requesting its body again. Redirect hops are replayed before reusing the final response so current scope and robots rules still apply.
+- If `--cache-ttl 0` is set, or the cached entry is older than the TTL, LumenFetch sends `If-None-Match` from `ETag` and/or `If-Modified-Since` from `Last-Modified` only at the cached final URL. User-supplied conditions take precedence.
+- A `304 Not Modified` reuses the body and refreshes the entry only for a single matching validator. `If-None-Match` takes precedence over `If-Modified-Since`. ETags use weak comparison: `W/"v1"` matches `"v1"`, but not `"V1"`. An unrelated condition, a wildcard, a list of tags or conflicting response validators cause an HTTP 304 error without changing the entry.
+- A `2xx` response replaces the cached entry. If `crawl` skips the new response as non-HTML, it removes the old entry without reading or storing the new body.
 - If revalidation returns another non-success status, the command fails with the HTTP error and leaves the existing cache entry in place.
 
 ### Cache limitations
@@ -182,7 +193,8 @@ Behavior details:
 - URLs are normalized by removing fragments and deduplicated before fetching.
 - Non-HTTP(S) links and common non-page file extensions (images, archives, documents, audio/video) are skipped.
 - `robots.txt` is checked per origin when `--obey-robots` is enabled; disallowed URLs are reported with `skipped: "robots.txt"` and are not fetched.
-- Non-HTML responses are included in the report with `skipped: "non-html"` and do not contribute links.
+- Cross-origin redirects are reported as `skipped: "external"` unless `--allow-external` is set. The destination is not contacted, even for robots rules, when it is outside the crawl scope.
+- Successful non-HTML responses are reported as `skipped: "non-html"` based on their headers. `crawl` does not read or cache their bodies; `fetch` can still read and cache plain text.
 - Failed fetches or non-2xx responses are included as page entries with `error` set and are also listed in `errors`.
 - The page limit counts all attempted page entries, including skipped and failed ones.
 
