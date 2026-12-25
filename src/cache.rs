@@ -8,10 +8,15 @@ use std::path::{Path, PathBuf};
 const MAX_FILENAME_LEN: usize = 128;
 const FALLBACK_FILENAME: &str = "entry";
 
+// Unversioned entries may contain lossy UTF-8 instead of charset-decoded text.
+// Their validators cannot repair that text on a 304, so treat them as misses.
+pub const FORMAT_VERSION: u8 = 2;
+
 /// A cached HTTP response. The body is stored after transport decompression and
 /// charset conversion, before any extraction or output formatting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CacheEntry {
+    pub version: u8,
     pub status: u16,
     pub content_type: String,
     pub final_url: String,
@@ -80,7 +85,9 @@ pub fn load(cache_dir: &Path, key: &str) -> Result<Option<CacheEntry>> {
                 .with_context(|| format!("failed to read cache entry {}", path.display()));
         }
     };
-    Ok(serde_json::from_slice(&bytes).ok())
+    Ok(serde_json::from_slice::<CacheEntry>(&bytes)
+        .ok()
+        .filter(|entry| entry.version == FORMAT_VERSION))
 }
 
 /// Atomically write a cache entry, creating the cache directory if needed.
@@ -120,6 +127,7 @@ mod tests {
 
     fn sample_entry() -> CacheEntry {
         CacheEntry {
+            version: FORMAT_VERSION,
             status: 200,
             content_type: "text/html; charset=utf-8".to_string(),
             final_url: "https://example.com/final".to_string(),

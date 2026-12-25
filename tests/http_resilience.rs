@@ -3,7 +3,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wiremock::matchers::method;
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const HTML_V1: &str = r#"<!doctype html>
@@ -298,6 +298,544 @@ async fn cache_revalidates_with_etag_and_last_modified_for_all_formats() {
         .expect("cache dir should be readable")
         .count();
     assert_eq!(cache_files, 1);
+}
+
+#[tokio::test]
+async fn fragments_share_a_cache_entry_and_its_validators() {
+    let server = MockServer::start().await;
+    let (_, responder) = sequenced_responses(vec![cached_response(), ResponseTemplate::new(304)]);
+    Mock::given(path("/page"))
+        .respond_with(responder)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().to_str().unwrap();
+    let url = format!("{}/page?q=1", server.uri());
+    for (fragment, ttl) in [("#first", "3600"), ("", "3600"), ("#second", "0")] {
+        let requested = format!("{url}{fragment}");
+        let output = run_fetch([
+            "--cache-dir",
+            cache,
+            "--cache-ttl",
+            ttl,
+            "--format",
+            "json",
+            &requested,
+        ]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let page: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(page["url"], requested);
+        assert_eq!(page["final_url"], url);
+        assert_eq!(page["extracted"]["title"], "Cache Page");
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].headers["if-none-match"], ETAG_V1);
+    assert_eq!(requests[1].headers["if-modified-since"], LAST_MODIFIED_V1);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn a_304_weakly_compares_single_request_and_response_etags() {
+    let server = MockServer::start().await;
+    let (_, responder) = sequenced_responses(vec![
+        cached_response(),
+        ResponseTemplate::new(304).insert_header("ETag", ETAG_V1),
+        ResponseTemplate::new(304).insert_header("ETag", "W/\"v1\""),
+        ResponseTemplate::new(304).insert_header("ETag", ETAG_V1),
+        ResponseTemplate::new(304).insert_header("ETag", "W/\"V1\""),
+    ]);
+    Mock::given(method("GET"))
+        .respond_with(responder)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.uri();
+    let args = [
+        "--cache-dir",
+        dir.path().to_str().unwrap(),
+        "--cache-ttl",
+        "0",
+        &url,
+    ];
+    assert!(run_fetch(args).status.success());
+    for condition in [
+        "If-None-Match: W/\"v1\"",
+        "If-None-Match: \"v1\"",
+        "If-None-Match: \"v1\"",
+    ] {
+        let output = run_fetch(args.into_iter().chain(["--header", condition]));
+        assert!(
+            stdout(&output).contains("Cached heading"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    let output = run_fetch(args);
+    assert!(stderr(&output).contains("304"), "{}", stdout(&output));
+    assert!(output.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn a_304_cannot_hide_a_conflicting_or_ambiguous_response_etag() {
+    let server = MockServer::start().await;
+    let (_, responder) = sequenced_responses(vec![
+        cached_response(),
+        ResponseTemplate::new(304).insert_header("ETag", "\"другая\"".as_bytes()),
+        ResponseTemplate::new(304)
+            .append_header("ETag", ETAG_V1)
+            .append_header("ETag", "\"v2\""),
+    ]);
+    Mock::given(method("GET"))
+        .respond_with(responder)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.uri();
+    let args = [
+        "--cache-dir",
+        dir.path().to_str().unwrap(),
+        "--cache-ttl",
+        "0",
+        &url,
+    ];
+    assert!(run_fetch(args).status.success());
+    for _ in 0..2 {
+        let output = run_fetch(args);
+        assert!(stderr(&output).contains("304"), "{}", stdout(&output));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn foreign_or_ambiguous_validators_never_refresh_a_cached_body() {
+    let server = MockServer::start().await;
+    let (_, responder) = sequenced_responses(vec![
+        cached_response(),
+        ResponseTemplate::new(304).insert_header("ETag", "\"v2\""),
+        ResponseTemplate::new(304),
+    ]);
+    Mock::given(method("GET"))
+        .respond_with(responder)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.uri();
+    let args = [
+        "--cache-dir",
+        dir.path().to_str().unwrap(),
+        "--cache-ttl",
+        "0",
+        &url,
+    ];
+    assert!(run_fetch(args).status.success());
+    let file = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = std::fs::read(&file).unwrap();
+    for conditions in [
+        vec!["--header", "If-None-Match: \"v2\""],
+        vec![
+            "--header",
+            "If-Modified-Since: Thu, 22 Oct 2015 07:28:00 GMT",
+        ],
+        vec!["--header", "If-None-Match: *"],
+        vec!["--header", "If-None-Match: \"v1\", \"v2\""],
+        vec![
+            "--header",
+            "If-None-Match: \"v1\"",
+            "--header",
+            "If-None-Match: \"v2\"",
+        ],
+        vec![
+            "--header",
+            "If-None-Match: \"v2\"",
+            "--header",
+            "If-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT",
+        ],
+    ] {
+        let output = run_fetch(args.into_iter().chain(conditions));
+        assert!(
+            !output.status.success(),
+            "unexpected body: {}",
+            stdout(&output)
+        );
+        assert!(stderr(&output).contains("304"));
+        assert!(output.stdout.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+    for condition in [
+        "If-None-Match: \"v1\"",
+        "If-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT",
+    ] {
+        let output = run_fetch(args.into_iter().chain(["--header", condition]));
+        assert!(
+            stdout(&output).contains("Cached heading"),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_304_requires_a_sent_validator_and_consistent_response_metadata() {
+    let server = MockServer::start().await;
+    let (_, responder) = sequenced_responses(vec![
+        html_response(HTML_V1),
+        ResponseTemplate::new(304),
+        html_response(HTML_V2).insert_header("Last-Modified", LAST_MODIFIED_V1),
+        ResponseTemplate::new(304),
+        ResponseTemplate::new(304).insert_header("Last-Modified", "Thu, 22 Oct 2015 07:28:00 GMT"),
+        cached_response(),
+        ResponseTemplate::new(304).insert_header("ETag", "\"v2\""),
+    ]);
+    Mock::given(method("GET"))
+        .respond_with(responder)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.uri();
+    let args = [
+        "--cache-dir",
+        dir.path().to_str().unwrap(),
+        "--cache-ttl",
+        "0",
+        &url,
+    ];
+    assert!(run_fetch(args).status.success());
+    assert!(stderr(&run_fetch(args)).contains("304"));
+    assert!(run_fetch(args).status.success());
+    assert!(stdout(&run_fetch(args)).contains("Fresh response"));
+    assert!(stderr(&run_fetch(args)).contains("304"));
+    assert!(run_fetch(args).status.success());
+    assert!(stderr(&run_fetch(args)).contains("304"));
+}
+
+#[tokio::test]
+async fn unversioned_windows_1251_cache_is_refetched_without_legacy_validators() {
+    use sha2::{Digest, Sha256};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(|request: &Request| {
+            if request.headers.contains_key("if-none-match")
+                || request.headers.contains_key("if-modified-since")
+            {
+                return ResponseTemplate::new(304);
+            }
+            ResponseTemplate::new(200)
+                .insert_header("ETag", ETAG_V1)
+                .set_body_raw(
+                    b"<p>\xcf\xf0\xe8\xe2\xe5\xf2</p>".to_vec(),
+                    "text/html; charset=windows-1251",
+                )
+        })
+        .mount(&server)
+        .await;
+    let url = format!("{}/", server.uri());
+    let key = Sha256::digest(format!("GET\n{url}"));
+    let legacy = serde_json::json!({
+        "status": 200, "content_type": "text/html; charset=windows-1251", "final_url": url,
+        "etag": ETAG_V1, "last_modified": LAST_MODIFIED_V1, "fetched_at": u64::MAX,
+        "body": "<p>������</p>"
+    });
+    for ttl in ["0", "3600"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(format!("{key:x}.json")), legacy.to_string()).unwrap();
+        for _ in 0..2 {
+            let output = run_fetch([
+                "--format",
+                "html",
+                "--cache-dir",
+                dir.path().to_str().unwrap(),
+                "--cache-ttl",
+                ttl,
+                &url,
+            ]);
+            assert_eq!(
+                stdout(&output).trim_end(),
+                "<p>Привет</p>",
+                "{}",
+                stderr(&output)
+            );
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].headers["if-none-match"], ETAG_V1);
+}
+
+#[tokio::test]
+async fn windows_1251_is_decoded_before_caching() {
+    let server = MockServer::start().await;
+    let bytes = b"<p>\xcf\xf0\xe8\xe2\xe5\xf2</p>";
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(bytes.to_vec(), "text/html; charset=windows-1251"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let output = run_fetch([
+            "--format",
+            "html",
+            "--cache-dir",
+            dir.path().to_str().unwrap(),
+            &server.uri(),
+        ]);
+        assert_eq!(stdout(&output).trim_end(), "<p>Привет</p>");
+    }
+}
+
+#[tokio::test]
+async fn redirects_share_one_timeout_and_retry_starts_a_new_budget() {
+    let server = MockServer::start().await;
+    let delay = Duration::from_millis(800);
+    Mock::given(path("/"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", "/slow")
+                .set_delay(delay),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/slow"))
+        .respond_with(html_response(HTML_V1).set_delay(delay))
+        .mount(&server)
+        .await;
+
+    let url = server.uri();
+    let output = run_fetch(["--timeout", "1", "--retries", "0", &url]);
+    assert!(
+        !output.status.success(),
+        "unexpected response: {}",
+        stdout(&output)
+    );
+    assert!(stderr(&output).contains("timed out"), "{}", stderr(&output));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+    let output = run_fetch([
+        "--timeout",
+        "1",
+        "--retries",
+        "1",
+        "--retry-delay-ms",
+        "0",
+        &url,
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Cached heading"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn robots_redirects_share_a_separate_timeout() {
+    let server = MockServer::start().await;
+    let delay = Duration::from_millis(800);
+    Mock::given(path("/robots.txt"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", "/rules")
+                .set_delay(delay),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/rules"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("User-agent: *\nDisallow: /\n")
+                .set_delay(delay),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/"))
+        .respond_with(html_response(HTML_V1))
+        .mount(&server)
+        .await;
+
+    // Unreadable rules are treated as empty, leaving the page its full timeout.
+    let output = run_fetch([
+        "--obey-robots",
+        "--timeout",
+        "1",
+        "--retries",
+        "0",
+        &server.uri(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Cached heading"));
+}
+
+#[tokio::test]
+async fn cross_origin_robots_wait_is_not_charged_to_page_redirects() {
+    let server = MockServer::start().await;
+    let target = MockServer::start().await;
+    Mock::given(path("/"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", target.uri()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/robots.txt"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("User-agent: *\nDisallow: /private\n")
+                .set_delay(Duration::from_millis(650)),
+        )
+        .mount(&target)
+        .await;
+    Mock::given(path("/"))
+        .respond_with(html_response(HTML_V1).set_delay(Duration::from_millis(650)))
+        .mount(&target)
+        .await;
+    let output = run_fetch([
+        "--timeout",
+        "1",
+        "--retries",
+        "0",
+        "--obey-robots",
+        &server.uri(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Cached heading"));
+}
+
+#[tokio::test]
+async fn utf8_redirect_locations_are_followed_for_pages_and_robots() {
+    let server = MockServer::start().await;
+    Mock::given(path("/robots.txt"))
+        .respond_with(ResponseTemplate::new(301).insert_header("Location", "/правила".as_bytes()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/новости".as_bytes()))
+        .mount(&server)
+        .await;
+    let rules = url::Url::parse(&format!("{}/правила", server.uri())).unwrap();
+    let news = url::Url::parse(&format!("{}/новости", server.uri())).unwrap();
+    Mock::given(path(rules.path()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /blocked\n"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path(news.path()))
+        .respond_with(html_response(HTML_V1))
+        .mount(&server)
+        .await;
+
+    let output = run_fetch(["--obey-robots", &server.uri()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Cached heading"));
+    let requests = server.received_requests().await.unwrap();
+    let paths: Vec<_> = requests.iter().map(|req| req.url.path()).collect();
+    assert_eq!(paths, ["/robots.txt", rules.path(), "/", news.path()]);
+}
+
+#[tokio::test]
+async fn fetch_checks_robots_before_following_a_redirect_to_another_origin() {
+    let server = MockServer::start().await;
+    let target = MockServer::start().await;
+    Mock::given(path("/"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/blocked", target.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/robots.txt"))
+        .respond_with(ResponseTemplate::new(301).insert_header("Location", "/rules"))
+        .mount(&target)
+        .await;
+    Mock::given(path("/rules"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /blocked\n"),
+        )
+        .mount(&target)
+        .await;
+    Mock::given(path("/blocked"))
+        .respond_with(html_response(HTML_V1))
+        .mount(&target)
+        .await;
+    let output = run_fetch(["--obey-robots", &server.uri()]);
+    assert!(
+        stderr(&output).contains("robots.txt"),
+        "{}",
+        stdout(&output)
+    );
+    let requests = target.received_requests().await.unwrap();
+    let paths: Vec<_> = requests.iter().map(|req| req.url.path()).collect();
+    assert_eq!(paths, ["/robots.txt", "/rules"]);
+}
+
+#[tokio::test]
+async fn redirects_enforce_the_limit_and_do_not_forward_user_headers_cross_origin() {
+    let server = MockServer::start().await;
+    let target = MockServer::start().await;
+    Mock::given(path("/"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "step"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/step"))
+        .respond_with(ResponseTemplate::new(308).insert_header("Location", target.uri()))
+        .mount(&server)
+        .await;
+    let (_, responder) =
+        sequenced_responses(vec![ResponseTemplate::new(503), html_response(HTML_V1)]);
+    Mock::given(path("/"))
+        .respond_with(responder)
+        .mount(&target)
+        .await;
+    for limit in ["0", "1"] {
+        let output = run_fetch(["--max-redirects", limit, &server.uri()]);
+        assert!(!output.status.success());
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+    let output = run_fetch([
+        "--max-redirects",
+        "2",
+        "--obey-robots",
+        "--retries",
+        "1",
+        "--retry-delay-ms",
+        "0",
+        "--header",
+        "X-Test: local",
+        "--header",
+        "If-None-Match: \"local\"",
+        "--cookie",
+        "fixture=1",
+        "--basic-auth",
+        "test:test",
+        &server.uri(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let requests = server.received_requests().await.unwrap();
+    let step = requests
+        .iter()
+        .rev()
+        .find(|req| req.url.path() == "/step")
+        .unwrap();
+    let remote = target.received_requests().await.unwrap();
+    assert_eq!(remote.iter().filter(|req| req.url.path() == "/").count(), 2);
+    for name in ["x-test", "cookie", "authorization", "if-none-match"] {
+        assert!(step.headers.contains_key(name));
+        for req in remote.iter().chain(
+            requests
+                .iter()
+                .filter(|req| req.url.path() == "/robots.txt"),
+        ) {
+            assert!(
+                !req.headers.contains_key(name),
+                "forwarded {name} to {}",
+                req.url
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -156,6 +156,190 @@ async fn crawl_respects_depth_limit_and_same_origin() {
 }
 
 #[tokio::test]
+async fn crawl_checks_each_redirect_before_fetching_the_target() {
+    let server = MockServer::start().await;
+    let target = MockServer::start().await;
+    Mock::given(path("/robots.txt"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /blocked"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/blocked"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/blocked"))
+        .respond_with(ResponseTemplate::new(303).insert_header("Location", target.uri()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/"))
+        .respond_with(html_response(&html("Remote", "<a href='/next'>Next</a>")))
+        .mount(&target)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().to_str().unwrap();
+    let output = crawl(&server, &["--obey-robots", "--allow-external"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pages"][0]["skipped"], "robots.txt");
+    assert!(!server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|req| req.url.path() == "/blocked"));
+    let output = crawl(&server, &["--cache-dir", cache]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pages"][0]["skipped"], "external");
+    assert!(target.received_requests().await.unwrap().is_empty());
+    let output = crawl(
+        &server,
+        &[
+            "--cache-dir",
+            cache,
+            "--allow-external",
+            "--header",
+            "X-Test: local",
+            "--cookie",
+            "fixture=1",
+        ],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pages"][0]["title"], "Remote");
+    let remote = target.received_requests().await.unwrap();
+    assert_eq!(remote.len(), 2);
+    for req in remote {
+        assert!(!req.headers.contains_key("x-test"));
+        assert!(!req.headers.contains_key("cookie"));
+    }
+    let output = crawl(&server, &["--cache-dir", cache]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pages"][0]["skipped"], "external");
+}
+
+#[tokio::test]
+async fn crawl_stops_at_external_redirect_even_before_requesting_robots() {
+    let server = MockServer::start().await;
+    let target = MockServer::start().await;
+    for route in ["/robots.txt", "/"] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", target.uri()))
+            .mount(&server)
+            .await;
+    }
+    let output = crawl(&server, &["--obey-robots"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(target.received_requests().await.unwrap().is_empty());
+    assert_eq!(report["pages"][0]["skipped"], "external");
+}
+
+#[test]
+fn crawl_does_not_read_a_truncated_non_html_body() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\nPNG").unwrap();
+    });
+    let output = Command::new(BIN)
+        .args(["crawl", &url, "--retries", "0"])
+        .output()
+        .unwrap();
+    worker.join().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pages"][0]["skipped"], "non-html", "{report}");
+    assert_eq!(report["pages"][0]["status"], 200);
+}
+
+#[tokio::test]
+async fn non_html_revalidation_evicts_cached_html_without_storing_the_new_body() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().to_str().unwrap();
+    Mock::given(path("/"))
+        .respond_with(html_response(&html("Old", "cached")).insert_header("ETag", "\"old\""))
+        .mount(&server)
+        .await;
+    let output = crawl(&server, &["--cache-dir", cache]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pages"][0]["title"], "Old");
+    server.reset().await;
+    Mock::given(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("plain text"))
+        .mount(&server)
+        .await;
+    for ttl in ["0", "3600"] {
+        let output = crawl(&server, &["--cache-dir", cache, "--cache-ttl", ttl]);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["pages"][0]["skipped"], "non-html", "{report}");
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].headers["if-none-match"], "\"old\"");
+    assert!(!requests[1].headers.contains_key("if-none-match"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn non_html_metadata_on_304_invalidates_the_html_entry() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().to_str().unwrap();
+    Mock::given(path("/"))
+        .respond_with(html_response(&html("Previous", "cached")).insert_header("ETag", "\"v1\""))
+        .mount(&server)
+        .await;
+    assert!(crawl(&server, &["--cache-dir", cache]).status.success());
+    server.reset().await;
+    Mock::given(path("/"))
+        .respond_with(
+            ResponseTemplate::new(304)
+                .insert_header("ETag", "\"v1\"")
+                .insert_header("Content-Type", "text/plain"),
+        )
+        .mount(&server)
+        .await;
+    let output = crawl(&server, &["--cache-dir", cache, "--cache-ttl", "0"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pages"][0]["skipped"], "non-html", "{report}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn only_fetch_caches_non_html_responses() {
+    let server = MockServer::start().await;
+    Mock::given(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("plain text"))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().to_str().unwrap();
+    let output = crawl(&server, &["--cache-dir", cache]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pages"][0]["skipped"], "non-html");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let output = Command::new(BIN)
+        .args([
+            "fetch",
+            &server.uri(),
+            "--cache-dir",
+            cache,
+            "--format",
+            "html",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "plain text"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn crawl_writes_jsonl_and_output_file() {
     let server = start_site().await;
 

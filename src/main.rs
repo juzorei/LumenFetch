@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, COOKIE, ETAG, IF_MODIFIED_SINCE,
-    IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
+    IF_NONE_MATCH, LAST_MODIFIED, LOCATION, RETRY_AFTER,
 };
 use reqwest::redirect::Policy;
 use serde::Serialize;
@@ -13,7 +13,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use url::Url;
@@ -62,7 +62,7 @@ enum Command {
 
 #[derive(Debug, Clone, Args)]
 struct HttpArgs {
-    /// HTTP timeout in seconds.
+    /// HTTP timeout in seconds per attempt, including redirects and body reads.
     #[arg(long, default_value_t = 30)]
     timeout: u64,
     /// Custom User-Agent.
@@ -178,6 +178,28 @@ struct FetchedPage {
 }
 
 impl FetchedPage {
+    fn from_headers(response: &reqwest::Response) -> Result<Self> {
+        let headers = response.headers();
+        let etag = single_header(headers, ETAG).filter(|tag| opaque_etag(tag).is_some());
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED
+            && headers.contains_key(ETAG)
+            && etag.is_none()
+        {
+            bail!(
+                "HTTP 304 Not Modified for {} with an invalid or ambiguous ETag",
+                response.url()
+            );
+        }
+        Ok(Self {
+            status: response.status().as_u16(),
+            content_type: header_value(headers, CONTENT_TYPE).unwrap_or_default(),
+            final_url: response.url().to_string(),
+            etag: etag.map(str::to_owned),
+            last_modified: header_value(headers, LAST_MODIFIED),
+            body: String::new(),
+        })
+    }
+
     fn from_cache(entry: cache::CacheEntry) -> Self {
         Self {
             status: entry.status,
@@ -191,6 +213,7 @@ impl FetchedPage {
 
     fn to_cache_entry(&self, fetched_at: u64) -> cache::CacheEntry {
         cache::CacheEntry {
+            version: cache::FORMAT_VERSION,
             status: self.status,
             content_type: self.content_type.clone(),
             final_url: self.final_url.clone(),
@@ -208,7 +231,32 @@ struct RetryConfig {
     base_delay_ms: u64,
 }
 
+#[derive(Default)]
+struct RequestAttempt {
+    retry_index: u32,
+    started: Option<Instant>,
+}
+
+enum Mode {
+    Fetch,
+    Crawl { allow_external: bool },
+}
+
+enum FetchOutcome {
+    Page(FetchedPage),
+    Skipped { url: String, reason: &'static str },
+}
+
+enum Hop {
+    Redirect(Url),
+    Page(FetchedPage),
+}
+
 struct ClientConfig {
+    start_url: Url,
+    mode: Mode,
+    max_redirects: u32,
+    timeout: Duration,
     client: reqwest::Client,
     headers: HeaderMap,
     cookie_header: Option<HeaderValue>,
@@ -223,7 +271,7 @@ struct ClientConfig {
 }
 
 impl ClientConfig {
-    fn from_args(args: &HttpArgs) -> Result<Self> {
+    fn from_args(args: &HttpArgs, start_url: &Url, mode: Mode) -> Result<Self> {
         let user_agent = args
             .user_agent
             .clone()
@@ -239,8 +287,7 @@ impl ClientConfig {
 
         let mut client_builder = reqwest::Client::builder()
             .user_agent(user_agent)
-            .timeout(Duration::from_secs(args.timeout.max(1)))
-            .redirect(redirect_policy(args.max_redirects));
+            .redirect(Policy::none());
         let proxy_label = if let Some(raw) = args.proxy.as_deref() {
             let proxy = parse_proxy(raw)?;
             let label = raw.trim().to_string();
@@ -255,6 +302,10 @@ impl ClientConfig {
         let cache_dir = args.cache_dir.clone();
         let cache_enabled = cache_dir.is_some() && !args.no_cache;
         Ok(Self {
+            start_url: start_url.clone(),
+            mode,
+            max_redirects: args.max_redirects,
+            timeout: Duration::from_secs(args.timeout.max(1)),
             client,
             headers,
             cookie_header,
@@ -272,106 +323,156 @@ impl ClientConfig {
         })
     }
 
-    async fn check_robots(&self, url: &Url) -> Result<()> {
-        if !self.obey_robots {
-            return Ok(());
-        }
+    fn in_scope(&self, url: &Url) -> bool {
+        !matches!(
+            self.mode,
+            Mode::Crawl {
+                allow_external: false
+            }
+        ) || is_same_origin(url, &self.start_url)
+    }
+
+    fn accepts_content(&self, content_type: &str) -> bool {
+        matches!(self.mode, Mode::Fetch) || is_html_content_type(content_type)
+    }
+
+    async fn robots_allow(&self, url: &Url) -> bool {
         let origin = url.origin().ascii_serialization();
-        let robots_txt = self.robots_txt(&origin).await;
-        if !robots_allows(&robots_txt, url.path()) {
-            bail!("robots.txt disallows fetching {}", url.path());
-        }
-        Ok(())
-    }
-
-    async fn robots_txt(&self, origin: &str) -> String {
         let mut cache = self.robots_cache.lock().await;
-        if let Some(txt) = cache.get(origin) {
-            return txt.clone();
+        if let Some(txt) = cache.get(&origin) {
+            return robots_allows(txt, url.path());
         }
-        let robots_url = format!("{origin}/robots.txt");
-        let txt = match self.client.get(&robots_url).send().await {
-            Ok(response) if response.status().is_success() => {
-                response.text().await.unwrap_or_default()
-            }
-            _ => String::new(),
-        };
-        cache.insert(origin.to_string(), txt.clone());
-        txt
+        let txt = self.load_robots(&origin).await.unwrap_or_default();
+        let allowed = robots_allows(&txt, url.path());
+        cache.insert(origin, txt);
+        allowed
     }
 
-    async fn fetch_page(&self, url: &Url) -> Result<FetchedPage> {
-        let cache_key = cache::key("GET", url.as_str());
-        let mut cached_entry = None;
-        if self.cache_enabled {
-            if let Some(cache_dir) = self.cache_dir.as_deref() {
-                cached_entry = cache::load(cache_dir, &cache_key).ok().flatten();
-            }
-        }
-        if let Some(entry) = &cached_entry {
-            if cache::is_fresh(entry, self.cache_ttl, unix_timestamp()) {
-                return Ok(FetchedPage::from_cache(entry.clone()));
-            }
-        }
+    // Manual redirects must not reset reqwest's timeout, which also covers the body.
+    fn get_with_budget(&self, url: Url, started: Instant) -> reqwest::RequestBuilder {
+        self.client
+            .get(url)
+            .timeout(self.timeout.saturating_sub(started.elapsed()))
+    }
 
-        let mut headers = self.headers.clone();
-        if !headers.contains_key(IF_NONE_MATCH) && !headers.contains_key(IF_MODIFIED_SINCE) {
-            if let Some(entry) = &cached_entry {
-                add_validator_header(&mut headers, IF_NONE_MATCH, entry.etag.as_deref());
-                add_validator_header(
-                    &mut headers,
-                    IF_MODIFIED_SINCE,
-                    entry.last_modified.as_deref(),
-                );
+    // Robots requests never inherit page headers, credentials, cache validators
+    // or recursive robots checks. They still observe the crawl scope and limit.
+    async fn load_robots(&self, origin: &str) -> Result<String> {
+        let mut url = Url::parse(&format!("{origin}/robots.txt"))?;
+        let started = Instant::now();
+        for _ in 0..=self.max_redirects {
+            if !self.in_scope(&url) {
+                break;
             }
-        }
-
-        let request_context = match &self.proxy_label {
-            Some(proxy) => format!("request to {url} via proxy {proxy} failed"),
-            None => format!("request to {url} failed"),
-        };
-        let page = request_with_retries(
-            &self.client,
-            url,
-            &headers,
-            self.cookie_header.as_ref(),
-            self.basic_auth
-                .as_ref()
-                .map(|(user, pass)| (user.as_str(), pass.as_str())),
-            self.retry,
-            &request_context,
-        )
-        .await?;
-
-        if page.status == 304 {
-            let Some(mut entry) = cached_entry else {
-                bail!("HTTP 304 Not Modified for {url}");
+            let response = self.get_with_budget(url, started).send().await?;
+            if response.status().is_success() {
+                return Ok(response.text().await?);
+            }
+            let Some(next) = redirect_target(&response)? else {
+                break;
             };
-            if page.etag.is_some() {
-                entry.etag = page.etag;
+            url = next;
+        }
+        Ok(String::new())
+    }
+
+    async fn fetch_page(&self, url: &Url) -> Result<FetchOutcome> {
+        let cache_key = cache::key("GET", url.as_str());
+        let cache_dir = self.cache_dir.as_deref().filter(|_| self.cache_enabled);
+        let cached = cache_dir.and_then(|dir| cache::load(dir, &cache_key).ok().flatten());
+        let mut current = url.clone();
+        let mut attempt = RequestAttempt::default();
+        let mut redirects = 0;
+        let mut forward_headers = is_same_origin(url, &self.start_url);
+        loop {
+            let reason = if !self.in_scope(&current) {
+                Some("external")
+            } else if self.obey_robots {
+                // Robots retrieval has its own deadline, also on cross-origin redirects.
+                let before = Instant::now();
+                let allowed = self.robots_allow(&current).await;
+                if let Some(started) = &mut attempt.started {
+                    *started += before.elapsed();
+                }
+                (!allowed).then_some("robots.txt")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Ok(FetchOutcome::Skipped {
+                    url: current.to_string(),
+                    reason,
+                });
             }
-            if page.last_modified.is_some() {
-                entry.last_modified = page.last_modified;
-            }
-            if !page.content_type.is_empty() {
-                entry.content_type = page.content_type;
-            }
-            entry.fetched_at = unix_timestamp();
-            if self.cache_enabled {
-                if let Some(cache_dir) = self.cache_dir.as_deref() {
-                    let _ = cache::store(cache_dir, &cache_key, &entry);
+
+            // Replay redirects before using a cached destination: a cached final
+            // URL alone cannot prove that every intermediate hop is allowed.
+            let entry = cached
+                .as_ref()
+                .filter(|entry| entry.final_url == current.as_str());
+            let mut headers = if forward_headers {
+                self.headers.clone()
+            } else {
+                HeaderMap::new()
+            };
+            if let Some(entry) = entry {
+                if cache::is_fresh(entry, self.cache_ttl, unix_timestamp()) {
+                    return Ok(FetchOutcome::Page(FetchedPage::from_cache(entry.clone())));
+                }
+                if !headers.contains_key(IF_NONE_MATCH) && !headers.contains_key(IF_MODIFIED_SINCE)
+                {
+                    add_validator_header(&mut headers, IF_NONE_MATCH, entry.etag.as_deref());
+                    add_validator_header(
+                        &mut headers,
+                        IF_MODIFIED_SINCE,
+                        entry.last_modified.as_deref(),
+                    );
                 }
             }
-            return Ok(FetchedPage::from_cache(entry));
-        }
 
-        if (200..300).contains(&page.status) && self.cache_enabled {
-            if let Some(cache_dir) = self.cache_dir.as_deref() {
-                let entry = page.to_cache_entry(unix_timestamp());
-                let _ = cache::store(cache_dir, &cache_key, &entry);
+            let page = match self
+                .request_with_retries(&current, &headers, forward_headers, &mut attempt)
+                .await?
+            {
+                Hop::Redirect(next) => {
+                    if redirects >= self.max_redirects {
+                        bail!("redirect limit exceeded for {url}");
+                    }
+                    redirects += 1;
+                    forward_headers &= is_same_origin(&current, &next);
+                    current = next;
+                    continue;
+                }
+                Hop::Page(page) => page,
+            };
+            let had_cached_body = cached.is_some();
+            let page = if page.status == 304 {
+                let Some(mut entry) = cached.filter(|entry| {
+                    entry.final_url == current.as_str()
+                        && validates_cached_version(&headers, entry, &page)
+                }) else {
+                    bail!("HTTP 304 Not Modified for {current} without a matching cached version");
+                };
+                entry.etag = page.etag.or(entry.etag);
+                entry.last_modified = page.last_modified.or(entry.last_modified);
+                if !page.content_type.is_empty() {
+                    entry.content_type = page.content_type;
+                }
+                FetchedPage::from_cache(entry)
+            } else {
+                page
+            };
+            if let Some(dir) = cache_dir.filter(|_| (200..300).contains(&page.status)) {
+                if self.accepts_content(&page.content_type) {
+                    let _ = cache::store(dir, &cache_key, &page.to_cache_entry(unix_timestamp()));
+                } else if had_cached_body {
+                    // The skipped representation supersedes the old body even though
+                    // crawl deliberately did not download a replacement.
+                    let _ = std::fs::remove_file(cache::entry_path(dir, &cache_key));
+                }
             }
+            return Ok(FetchOutcome::Page(page));
         }
-        Ok(page)
     }
 }
 
@@ -445,23 +546,22 @@ fn write_output_file(path: &Path, contents: &str) -> Result<()> {
 }
 
 fn parse_http_url(raw: &str) -> Result<Url> {
-    let url = Url::parse(raw).with_context(|| format!("invalid URL {raw:?}"))?;
+    let mut url = Url::parse(raw).with_context(|| format!("invalid URL {raw:?}"))?;
     if !matches!(url.scheme(), "http" | "https") {
         bail!("only http and https URLs are supported");
     }
-    Ok(url)
-}
-
-fn normalize_crawl_url(mut url: Url) -> Url {
+    // Fragments identify a location in the document, not an HTTP resource.
     url.set_fragment(None);
-    url
+    Ok(url)
 }
 
 async fn fetch(args: FetchArgs) -> Result<String> {
     let url = parse_http_url(&args.url)?;
-    let config = ClientConfig::from_args(&args.http)?;
-    config.check_robots(&url).await?;
-    let page = config.fetch_page(&url).await?;
+    let config = ClientConfig::from_args(&args.http, &url, Mode::Fetch)?;
+    let page = match config.fetch_page(&url).await? {
+        FetchOutcome::Page(page) => page,
+        FetchOutcome::Skipped { url, reason } => bail!("{reason} disallows fetching {url}"),
+    };
     if !(200..300).contains(&page.status) {
         bail!("HTTP {} for {}", page.status, args.url);
     }
@@ -473,8 +573,14 @@ async fn crawl(args: CrawlArgs) -> Result<()> {
     if !matches!(format.as_str(), "json" | "jsonl") {
         bail!("unsupported format {format:?}; expected json or jsonl");
     }
-    let start_url = normalize_crawl_url(parse_http_url(&args.url)?);
-    let config = Arc::new(ClientConfig::from_args(&args.http)?);
+    let start_url = parse_http_url(&args.url)?;
+    let config = Arc::new(ClientConfig::from_args(
+        &args.http,
+        &start_url,
+        Mode::Crawl {
+            allow_external: args.allow_external,
+        },
+    )?);
     let report = crawl_site(start_url, &config, &args).await?;
     let output = match format.as_str() {
         "json" => serde_json::to_string_pretty(&report)?,
@@ -553,14 +659,10 @@ async fn crawl_site(
             pages.push(page);
             if depth < max_depth {
                 for link in links {
-                    let Ok(mut url) = Url::parse(&link) else {
+                    let Ok(url) = parse_http_url(&link) else {
                         continue;
                     };
-                    if !matches!(url.scheme(), "http" | "https") {
-                        continue;
-                    }
-                    url.set_fragment(None);
-                    if !args.allow_external && !is_same_origin(&url, &start_url) {
+                    if !config.in_scope(&url) {
                         continue;
                     }
                     if is_skipped_file_url(&url) {
@@ -584,25 +686,25 @@ async fn crawl_site(
 
 async fn crawl_page(config: &ClientConfig, url: Url, depth: u8) -> CrawlResult {
     let url_string = url.to_string();
-    if config.check_robots(&url).await.is_err() {
-        return CrawlResult {
-            page: CrawlPage {
-                url: url_string.clone(),
-                final_url: url_string,
-                status: 0,
-                title: None,
-                description: None,
-                depth,
-                links_count: 0,
-                word_count: 0,
-                error: None,
-                skipped: Some("robots.txt".to_string()),
-            },
-            links: Vec::new(),
-        };
-    }
     let page = match config.fetch_page(&url).await {
-        Ok(page) => page,
+        Ok(FetchOutcome::Page(page)) => page,
+        Ok(FetchOutcome::Skipped { url, reason }) => {
+            return CrawlResult {
+                page: CrawlPage {
+                    url: url_string,
+                    final_url: url,
+                    status: 0,
+                    title: None,
+                    description: None,
+                    depth,
+                    links_count: 0,
+                    word_count: 0,
+                    error: None,
+                    skipped: Some(reason.to_string()),
+                },
+                links: Vec::new(),
+            };
+        }
         Err(error) => {
             return CrawlResult {
                 page: CrawlPage {
@@ -768,24 +870,46 @@ fn add_validator_header(headers: &mut HeaderMap, name: HeaderName, value: Option
     }
 }
 
-fn build_http_request(
-    client: &reqwest::Client,
-    url: &Url,
+fn single_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(value.as_bytes()).ok()
+}
+
+// RFC 9110 §8.8.3: weak comparison ignores only the W/ prefix. A comma
+// inside one opaque tag is valid; an embedded quote (e.g. a list) is not.
+fn opaque_etag(value: &str) -> Option<&str> {
+    let tag = value.strip_prefix("W/").unwrap_or(value);
+    let opaque = tag.strip_prefix('"')?.strip_suffix('"')?;
+    opaque
+        .bytes()
+        .all(|byte| matches!(byte, b'!' | b'#'..=b'~' | 0x80..=0xff))
+        .then_some(opaque)
+}
+
+fn validates_cached_version(
     headers: &HeaderMap,
-    cookie_header: Option<&HeaderValue>,
-    basic_auth: Option<(&str, &str)>,
-) -> reqwest::RequestBuilder {
-    let mut request = client.get(url.clone());
-    for (name, value) in headers {
-        request = request.header(name.clone(), value.clone());
+    entry: &cache::CacheEntry,
+    page: &FetchedPage,
+) -> bool {
+    let stored = entry.etag.as_deref().and_then(opaque_etag);
+    if let (Some(received), Some(stored)) = (&page.etag, stored) {
+        if opaque_etag(received) != Some(stored) {
+            return false;
+        }
     }
-    if let Some(cookie) = cookie_header {
-        request = request.header(COOKIE, cookie.clone());
+    // If-None-Match takes precedence; never fall back to a date for an
+    // unrelated, wildcard, repeated or multi-tag condition.
+    if headers.contains_key(IF_NONE_MATCH) {
+        return stored.is_some()
+            && single_header(headers, IF_NONE_MATCH).and_then(opaque_etag) == stored;
     }
-    if let Some((user, pass)) = basic_auth {
-        request = request.basic_auth(user, Some(pass));
-    }
-    request
+    entry.last_modified.is_some()
+        && single_header(headers, IF_MODIFIED_SINCE) == entry.last_modified.as_deref()
+        && (page.last_modified.is_none() || page.last_modified == entry.last_modified)
 }
 
 fn header_value(headers: &HeaderMap, name: HeaderName) -> Option<String> {
@@ -818,87 +942,87 @@ fn is_retryable_request_error(err: &reqwest::Error) -> bool {
     !err.is_builder() && !err.is_redirect()
 }
 
-async fn request_with_retries(
-    client: &reqwest::Client,
-    url: &Url,
-    headers: &HeaderMap,
-    cookie_header: Option<&HeaderValue>,
-    basic_auth: Option<(&str, &str)>,
-    retry: RetryConfig,
-    error_context: &str,
-) -> Result<FetchedPage> {
-    let max_retries = u32::from(retry.retries);
-    let mut retry_index = 0u32;
-
-    loop {
-        let request = build_http_request(client, url, headers, cookie_header, basic_auth);
-        match request.send().await {
-            Ok(response) => {
-                let status = response.status();
-                let should_retry_status =
-                    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
-                if should_retry_status && retry_index < max_retries {
-                    let delay = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                        retry_after_delay(response.headers()).unwrap_or_else(|| {
-                            retry_backoff_delay(retry.base_delay_ms, retry_index)
-                        })
-                    } else {
-                        retry_backoff_delay(retry.base_delay_ms, retry_index)
-                    };
-                    drop(response);
-                    tokio::time::sleep(delay).await;
-                    retry_index += 1;
-                    continue;
+impl ClientConfig {
+    async fn request_with_retries(
+        &self,
+        url: &Url,
+        headers: &HeaderMap,
+        forward_headers: bool,
+        attempt: &mut RequestAttempt,
+    ) -> Result<Hop> {
+        loop {
+            let can_retry = attempt.retry_index < u32::from(self.retry.retries);
+            let mut delay = retry_backoff_delay(self.retry.base_delay_ms, attempt.retry_index);
+            let started = *attempt.started.get_or_insert_with(Instant::now);
+            let mut request = self
+                .get_with_budget(url.clone(), started)
+                .headers(headers.clone());
+            if forward_headers {
+                if let Some(cookie) = &self.cookie_header {
+                    request = request.header(COOKIE, cookie);
                 }
-
-                let final_url = response.url().to_string();
-                let content_type =
-                    header_value(response.headers(), CONTENT_TYPE).unwrap_or_default();
-                let etag = header_value(response.headers(), ETAG);
-                let last_modified = header_value(response.headers(), LAST_MODIFIED);
-                let status_code = status.as_u16();
-
-                if status == reqwest::StatusCode::NOT_MODIFIED || !status.is_success() {
-                    return Ok(FetchedPage {
-                        status: status_code,
-                        content_type,
-                        final_url,
-                        etag,
-                        last_modified,
-                        body: String::new(),
-                    });
-                }
-
-                match response.text().await {
-                    Ok(body) => {
-                        return Ok(FetchedPage {
-                            status: status_code,
-                            content_type,
-                            final_url,
-                            etag,
-                            last_modified,
-                            body,
-                        });
-                    }
-                    Err(err) if retry_index < max_retries && is_retryable_request_error(&err) => {
-                        tokio::time::sleep(retry_backoff_delay(retry.base_delay_ms, retry_index))
-                            .await;
-                        retry_index += 1;
-                    }
-                    Err(err) => {
-                        return Err(err).with_context(|| "failed to read response body");
-                    }
+                if let Some((user, pass)) = &self.basic_auth {
+                    request = request.basic_auth(user, Some(pass));
                 }
             }
-            Err(err) if retry_index < max_retries && is_retryable_request_error(&err) => {
-                tokio::time::sleep(retry_backoff_delay(retry.base_delay_ms, retry_index)).await;
-                retry_index += 1;
+            match request.send().await {
+                Ok(response)
+                    if can_retry && response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    delay = retry_after_delay(response.headers()).unwrap_or(delay);
+                }
+                Ok(response) if can_retry && response.status().is_server_error() => {}
+                Ok(response) => {
+                    if self.max_redirects > 0 {
+                        if let Some(next) = redirect_target(&response)? {
+                            return Ok(Hop::Redirect(next));
+                        }
+                    }
+                    let mut page = FetchedPage::from_headers(&response)?;
+                    if !response.status().is_success() || !self.accepts_content(&page.content_type)
+                    {
+                        return Ok(Hop::Page(page));
+                    }
+                    match response.text().await {
+                        Ok(body) => {
+                            page.body = body;
+                            return Ok(Hop::Page(page));
+                        }
+                        Err(err) if can_retry && is_retryable_request_error(&err) => {}
+                        Err(err) => return Err(err).context("failed to read response body"),
+                    }
+                }
+                Err(err) if can_retry && is_retryable_request_error(&err) => {}
+                Err(err) => {
+                    return Err(err).with_context(|| match &self.proxy_label {
+                        Some(proxy) => format!("request to {url} via proxy {proxy} failed"),
+                        None => format!("request to {url} failed"),
+                    })
+                }
             }
-            Err(err) => {
-                return Err(err).with_context(|| error_context.to_string());
-            }
+            tokio::time::sleep(delay).await;
+            attempt.retry_index += 1;
+            attempt.started = None;
         }
     }
+}
+
+fn redirect_target(response: &reqwest::Response) -> Result<Option<Url>> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let Some(location) = response.headers().get(LOCATION) else {
+        return Ok(None);
+    };
+    let mut next = response
+        .url()
+        .join(std::str::from_utf8(location.as_bytes()).context("invalid UTF-8 in Location")?)
+        .context("invalid redirect URL")?;
+    if !matches!(next.scheme(), "http" | "https") {
+        bail!("only http and https redirects are supported");
+    }
+    next.set_fragment(None);
+    Ok(Some(next))
 }
 
 fn unix_timestamp() -> u64 {
@@ -906,14 +1030,6 @@ fn unix_timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
-}
-
-fn redirect_policy(max_redirects: u32) -> Policy {
-    if max_redirects == 0 {
-        Policy::none()
-    } else {
-        Policy::limited(max_redirects as usize)
-    }
 }
 
 /// Parse and validate a proxy URL for `reqwest::Proxy::all`.
@@ -1418,7 +1534,7 @@ mod tests {
     fn crawl_url_helpers_filter_and_normalize() {
         let base = Url::parse("https://example.com/dir/page").unwrap();
         let same = Url::parse("https://example.com/other#frag").unwrap();
-        let clipped = normalize_crawl_url(same.clone());
+        let clipped = parse_http_url(same.as_str()).unwrap();
         assert_eq!(clipped.as_str(), "https://example.com/other");
         assert!(is_same_origin(&base, &same));
         assert!(!is_same_origin(
